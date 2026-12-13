@@ -1,5 +1,7 @@
 // DNS Zone Contributor on one zone, for the identity that writes the
 // _acme-challenge TXT records. Deployed into the zone's resource group.
+// The role covers every record in the zone; the README's "Least privilege"
+// section describes pointing it at a zone used only for challenges.
 
 param dnsZoneName string
 param principalId string

@@ -70,7 +70,7 @@ The scenarios are: first issuance (with the ACME account key persisted), a resta
 
 ### Testing against Azure
 
-To try a change in Azure, push the image to your own registry and deploy it as described in [Deploy to Azure Container Apps](README.md#deploy-to-azure-container-apps). **Always** set `ACME_CA_URL=https://acme-staging-v02.api.letsencrypt.org/directory` while testing, so you do not hit the Let's Encrypt production rate limits.
+To try a change in Azure, push the image to your own registry and deploy it as described in the [Quick start](README.md#quick-start). **Always** set `ACME_CA_URL=https://acme-staging-v02.api.letsencrypt.org/directory` while testing, so you do not hit the Let's Encrypt production rate limits.
 
 ### Coding guidelines
 

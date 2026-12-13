@@ -16,7 +16,7 @@
 @description('Existing Container Apps environment, in this resource group.')
 param environmentName string
 
-@description('Existing Key Vault using the Azure RBAC permission model, in this resource group.')
+@description('Existing Key Vault using the Azure RBAC permission model, in this resource group. The roles below cover the whole vault: use one that holds only these certificates.')
 param keyVaultName string
 
 @description('Existing Azure DNS zone holding the domains, e.g. example.com.')
