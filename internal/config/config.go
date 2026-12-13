@@ -25,12 +25,22 @@ type Config struct {
 	Email string `envconfig:"EMAIL"`
 
 	// Certificate handling
-	CertName        string        `envconfig:"AZURE_CERT_NAME" default:"acme-cert"`
-	PFXPassword     string        `envconfig:"PFX_PASSWORD"`
-	CheckInterval   time.Duration `envconfig:"CHECK_INTERVAL" default:"24h"`
-	RetryInterval   time.Duration `envconfig:"RETRY_INTERVAL" default:"1h"`
-	RenewBeforeDays int           `envconfig:"RENEW_BEFORE_DAYS" default:"30"`
-	ACMECAURL       string        `envconfig:"ACME_CA_URL" default:"https://acme-v02.api.letsencrypt.org/directory"`
+	CertName      string        `envconfig:"AZURE_CERT_NAME" default:"acme-cert"`
+	PFXPassword   string        `envconfig:"PFX_PASSWORD"`
+	CheckInterval time.Duration `envconfig:"CHECK_INTERVAL" default:"24h"`
+	RetryInterval time.Duration `envconfig:"RETRY_INTERVAL" default:"1h"`
+	// RenewBeforeDays 0 means a third of the certificate's lifetime: 30
+	// days for a 90-day certificate, 15 for a 45-day one.
+	RenewBeforeDays int `envconfig:"RENEW_BEFORE_DAYS" default:"0"`
+	// ARIEnabled lets the CA move the renewal earlier (RFC 9773), e.g.
+	// ahead of a mass revocation.
+	ARIEnabled bool `envconfig:"ARI_ENABLED" default:"true"`
+	// KeyType of issued certificates, one of KeyTypes.
+	KeyType string `envconfig:"KEY_TYPE" default:"rsa2048"`
+	// ACMEProfile requests a CA profile (Let's Encrypt: classic, tlsserver,
+	// shortlived); empty leaves the choice to the CA.
+	ACMEProfile string `envconfig:"ACME_PROFILE"`
+	ACMECAURL   string `envconfig:"ACME_CA_URL" default:"https://acme-v02.api.letsencrypt.org/directory"`
 
 	// ACME account key persistence; set to "" to disable and register a fresh
 	// account on every start.
@@ -78,6 +88,9 @@ const (
 	DNSProviderHTTPReq = "httpreq"
 )
 
+// KeyTypes are the accepted KEY_TYPE values.
+var KeyTypes = []string{"rsa2048", "rsa3072", "rsa4096", "ec256", "ec384"}
+
 // VaultURL is the Key Vault endpoint the clients talk to.
 func (c Config) VaultURL() string {
 	if c.KeyVaultURL != "" {
@@ -93,6 +106,7 @@ func Load() (Config, error) {
 		return cfg, err
 	}
 	cfg.Domains = normalizeDomains(cfg.Domains)
+	cfg.KeyType = strings.ToLower(strings.TrimSpace(cfg.KeyType))
 	cfg.Challenge = strings.ToLower(strings.TrimSpace(cfg.Challenge))
 	cfg.DNSProvider = strings.ToLower(strings.TrimSpace(cfg.DNSProvider))
 	if cfg.SMTPFrom == "" {
@@ -139,6 +153,9 @@ func (c Config) validate() error {
 		}
 	default:
 		return fmt.Errorf("CHALLENGE must be %q or %q, got %q", ChallengeHTTP01, ChallengeDNS01, c.Challenge)
+	}
+	if !slices.Contains(KeyTypes, c.KeyType) {
+		return fmt.Errorf("KEY_TYPE must be one of %v, got %q", KeyTypes, c.KeyType)
 	}
 	if c.DNSPropagationWait < 0 {
 		return fmt.Errorf("DNS_PROPAGATION_WAIT must not be negative, got %s", c.DNSPropagationWait)
