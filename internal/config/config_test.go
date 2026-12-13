@@ -111,6 +111,40 @@ func TestLoadConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("challenge", func(t *testing.T) {
+		setRequired(t)
+		t.Setenv("DOMAINS", "*.example.com,example.com")
+		if _, err := Load(); err == nil {
+			t.Error("expected error: wildcard with http-01")
+		}
+		t.Setenv("CHALLENGE", "DNS-01")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Challenge != ChallengeDNS01 || cfg.DNSProvider != DNSProviderAzure {
+			t.Errorf("got challenge %q provider %q", cfg.Challenge, cfg.DNSProvider)
+		}
+		t.Setenv("DNS_PROVIDER", "cloudflare")
+		if _, err := Load(); err == nil {
+			t.Error("expected error: unsupported DNS provider")
+		}
+		t.Setenv("DNS_PROVIDER", "httpreq")
+		t.Setenv("DNS_RESOLVERS", "10.0.0.53:53,1.1.1.1")
+		t.Setenv("DNS_PROPAGATION_WAIT", "30s")
+		cfg, err = Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(cfg.DNSResolvers, []string{"10.0.0.53:53", "1.1.1.1"}) || cfg.DNSPropagationWait != 30*time.Second {
+			t.Errorf("resolvers %q wait %s", cfg.DNSResolvers, cfg.DNSPropagationWait)
+		}
+		t.Setenv("CHALLENGE", "tls-alpn-01")
+		if _, err := Load(); err == nil {
+			t.Error("expected error: unsupported challenge")
+		}
+	})
+
 	t.Run("invalid intervals", func(t *testing.T) {
 		cases := []struct{ key, value string }{
 			{"CHECK_INTERVAL", "0s"},
@@ -158,6 +192,9 @@ func TestLoadConfig(t *testing.T) {
 		}
 		if cfg.HTTPAddr != ":8080" || cfg.AdminAddr != ":8081" {
 			t.Errorf("listener defaults: got %q / %q", cfg.HTTPAddr, cfg.AdminAddr)
+		}
+		if cfg.Challenge != ChallengeHTTP01 || cfg.RunOnce {
+			t.Errorf("challenge/run-once defaults: got %q / %v", cfg.Challenge, cfg.RunOnce)
 		}
 		if cfg.NotifyEnabled {
 			t.Error("NotifyEnabled should default to false")

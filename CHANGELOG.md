@@ -23,6 +23,10 @@ The project is maintained again: the "no longer maintained" notice is gone from 
 
 ### Added
 
+- **DNS-01 challenges** (`CHALLENGE=dns-01`) through Azure DNS (`DNS_PROVIDER=azure`, lego's `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, `AZURE_ZONE_NAME`), authenticated with the same managed identity as Key Vault, or through any DNS behind a webhook (`DNS_PROVIDER=httpreq`). This brings **wildcard certificates** and **internal-only environments**, which neither HTTP-01 nor the managed certificates of Container Apps can serve. `DNS_RESOLVERS` and `DNS_PROPAGATION_WAIT` tune the propagation check. With DNS-01 no public listener is opened. Wildcard domains with HTTP-01 are rejected at startup.
+- **Single-run mode** (`RUN_ONCE=true`) for scheduled Container Apps jobs: one cycle, then exit `0` (certificate valid or renewed) or `1` (cycle failed), with no admin listener.
+- README: binding the Key Vault certificate in Container Apps (environment identity, versionless secret URL, `hostname bind`); troubleshooting now says a rotated certificate is applied within 12 hours, as documented, rather than "a few minutes". When to use this instead of managed certificates, requirements per challenge type, Azure DNS settings, a recipe for a wildcard certificate as a scheduled job, DNS-01 troubleshooting.
+- e2e: a wildcard certificate over DNS-01 in a single run (lego's httpreq provider via the mock, TXT records served by `pebble-challtestsrv`), and a second run that skips the valid certificate.
 - Certificates are imported with an `acme-ca` tag holding the ACME directory URL. When `ACME_CA_URL` changes, typically from the staging to the production CA, the next cycle reissues instead of keeping the still-valid staging certificate. Certificates imported by earlier versions have no tag and are judged as before.
 - `AZURE_KEYVAULT_URL`, the full vault URL, for Key Vaults outside the public cloud (Azure China, Azure Government). `AZURE_KEYVAULT_NAME` still works and assumes `vault.azure.net`.
 - SMTP over implicit TLS when `SMTP_PORT` is `465`.
