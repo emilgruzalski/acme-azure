@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/emilgruzalski/acme-az-aca)](https://github.com/emilgruzalski/acme-az-aca/releases/latest)
 [![License](https://img.shields.io/github/license/emilgruzalski/acme-az-aca)](LICENSE)
 
-A sidecar container that keeps **Let's Encrypt certificates for Azure Container Apps** issued and renewed: it answers the ACME HTTP-01 challenges, converts the certificate to PFX in memory and imports it into **Azure Key Vault**, where your Container Apps custom domains pick it up.
+A small container that keeps **Let's Encrypt certificates for Azure Container Apps** issued and renewed: it proves control of your domains over DNS-01 or HTTP-01, converts the certificate to PFX in memory and imports it into **Azure Key Vault**, where your Container Apps custom domains pick it up. It runs in your environment next to your apps, as a scheduled job or as a container app of its own.
 
 Use it to serve your own domains on Container Apps with free, automatically renewed certificates — without a cron job, a VM or certificates copied around by hand.
 
@@ -18,7 +18,7 @@ Use it to serve your own domains on Container Apps with free, automatically rene
 
 ## Requirements
 
-- An Azure Key Vault and a managed identity (or service principal) with **Key Vault Certificates Officer** on it — plus **Key Vault Secrets Officer** for ACME account persistence (recommended; without it a new Let's Encrypt account is registered on every restart).
+- An Azure Key Vault and a managed identity (or service principal) with **Key Vault Certificates Officer** on it — plus **Key Vault Secrets Officer** for ACME account persistence (recommended; without it a new Let's Encrypt account is registered on every restart). Both roles cover the whole vault, so give this tool a vault of its own: see [Least privilege](#least-privilege).
 
 For **HTTP-01** (default):
 
@@ -29,30 +29,95 @@ For **HTTP-01** (default):
 
 For **DNS-01** (`CHALLENGE=dns-01`):
 
-- The domains' zone hosted in **Azure DNS**, and **DNS Zone Contributor** on that zone for the same identity. For DNS hosted elsewhere, a webhook that creates and deletes TXT records (`DNS_PROVIDER=httpreq`).
+- The domains' zone hosted in **Azure DNS**, and **DNS Zone Contributor** on that zone for the same identity (or on a small zone used only for challenges: see [Least privilege](#least-privilege)). For DNS hosted elsewhere, a webhook that creates and deletes TXT records (`DNS_PROVIDER=httpreq`).
 - Nothing else: no ingress, no public endpoint, any number of replicas or a scheduled job.
 
 ## Quick start
 
-### Deploy to Azure Container Apps
+Both setups start the same way: a user-assigned identity with the Key Vault roles. Creating it before the container means the first run already has access.
 
 ```bash
-az containerapp create \
-  --name acme-az-aca \
-  --resource-group mygroup \
-  --environment myenv \
-  --image ghcr.io/emilgruzalski/acme-az-aca:latest \
-  --target-port 8080 \
-  --ingress external \
-  --min-replicas 1 \
-  --max-replicas 1 \
-  --env-vars \
-    DOMAINS="dev.example.com,prd.example.com" \
-    AZURE_KEYVAULT_NAME="<keyvault-name>"
+az identity create --name id-acme-az-aca --resource-group mygroup
+principal=$(az identity show --name id-acme-az-aca --resource-group mygroup --query principalId -o tsv)
+vault=$(az keyvault show --name "<keyvault-name>" --query id -o tsv)
+for role in "Key Vault Certificates Officer" "Key Vault Secrets Officer"; do
+  az role assignment create --assignee-object-id "$principal" --assignee-principal-type ServicePrincipal \
+    --role "$role" --scope "$vault"
+done
 ```
 
-> [!IMPORTANT]
-> Set up the ingress rule routing `/.well-known/acme-challenge/*` to this container **before** the first certificate run. Without it the HTTP-01 challenge times out and you burn Let's Encrypt rate limits (5 failed validations per domain per hour, 5 duplicate certificates per week). Try it against the [staging CA](#test-against-the-lets-encrypt-staging-ca) first.
+Then pick one:
+
+| | DNS-01 as a scheduled job | HTTP-01 as a container app |
+| --- | --- | --- |
+| Use it when | the zone is in Azure DNS; wildcards; internal-only environments | the zone is elsewhere and the domains are served publicly by this environment |
+| Needs | **DNS Zone Contributor** on the zone | an HTTP route configuration on the environment, exactly one replica |
+| Runs | once a day, nothing in between | all the time |
+| Steps | [Wildcard certificate as a scheduled job](#wildcard-certificate-as-a-scheduled-job-dns-01): one more role and one command | below |
+
+The same two setups as templates, with the identity and role assignments included: [`examples/`](examples/README.md) (Bicep and Terraform).
+
+### HTTP-01 as a container app
+
+Container Apps has no per-app path rules, so sending only `/.well-known/acme-challenge/*` to this container takes an [HTTP route configuration](https://learn.microsoft.com/azure/container-apps/rule-based-routing) on the environment. The custom domains are then bound to the route configuration, [not to your app](https://learn.microsoft.com/azure/container-apps/rule-based-routing-custom-domain).
+
+1. Point each domain's DNS at the environment (an `A` record and the `asuid` `TXT` record, as in the page linked above).
+
+2. Create the container. Its ingress stays internal: the route configuration is what makes it reachable.
+
+   ```bash
+   az containerapp create \
+     --name acme-az-aca \
+     --resource-group mygroup \
+     --environment myenv \
+     --image ghcr.io/emilgruzalski/acme-az-aca:2.0 \
+     --target-port 8080 \
+     --ingress internal \
+     --allow-insecure \
+     --min-replicas 1 \
+     --max-replicas 1 \
+     --user-assigned <identity-resource-id> \
+     --env-vars \
+       DOMAINS="dev.example.com,prd.example.com" \
+       AZURE_KEYVAULT_NAME="<keyvault-name>" \
+       AZURE_CLIENT_ID="<identity-client-id>" \
+       ACME_CA_URL="https://acme-staging-v02.api.letsencrypt.org/directory"
+   ```
+
+3. Route the challenge path to it and everything else to your app. Save this as `routing.yml`:
+
+   ```yaml
+   customDomains:
+     - name: dev.example.com
+       bindingType: Disabled # HTTP only, until the certificate exists
+     - name: prd.example.com
+       bindingType: Disabled
+   rules:
+     - description: ACME HTTP-01 challenges
+       routes:
+         - match:
+             pathSeparatedPrefix: /.well-known/acme-challenge
+       targets:
+         - containerApp: acme-az-aca
+     - description: Everything else
+       routes:
+         - match:
+             prefix: /
+       targets:
+         - containerApp: myapp
+   ```
+
+   ```bash
+   az containerapp env http-route-config create \
+     --resource-group mygroup \
+     --name myenv \
+     --http-route-config-name acmeroutes \
+     --yaml routing.yml
+   ```
+
+4. The container's first attempt ran before the route existed and failed; it retries after an hour, or at once if you restart its revision (`az containerapp revision restart`). Check its log for `certificate renewed`. It runs against the [staging CA](#test-against-the-lets-encrypt-staging-ca) here on purpose: a route that does not work yet costs failed validations, and Let's Encrypt allows only 5 per domain per hour in production. When staging works, remove `ACME_CA_URL`.
+
+5. [Bind the certificate](#bind-the-certificate-in-container-apps).
 
 ### Bind the certificate in Container Apps
 
@@ -70,9 +135,11 @@ az containerapp hostname bind --name myapp --resource-group mygroup \
   --hostname dev.example.com --environment myenv --certificate acme-cert
 ```
 
+With HTTP-01 the domains belong to the route configuration, so skip `hostname bind`: in `routing.yml` set `bindingType: SniEnabled` and `certificateId` (the `id` in the output of `certificate upload`) on each domain, then run `az containerapp env http-route-config update` with the same arguments as `create`.
+
 The `--akv-url` is the versionless secret URL of the certificate (Key Vault exposes every certificate as a secret of the same name), so each renewal is picked up without touching the binding. Container Apps applies a rotated certificate [within 12 hours](https://learn.microsoft.com/azure/container-apps/key-vault-certificates-manage#rotate-certificates), well inside the 30-day renewal window.
 
-Release images are published to `ghcr.io/emilgruzalski/acme-az-aca` on every version tag, as a multi-arch manifest for `linux/amd64` and `linux/arm64`, tagged `MAJOR.MINOR.PATCH`, `MAJOR.MINOR` and `latest`.
+Release images are published to `ghcr.io/emilgruzalski/acme-az-aca` on every version tag, as a multi-arch manifest for `linux/amd64` and `linux/arm64`, tagged `MAJOR.MINOR.PATCH`, `MAJOR.MINOR` and `latest`. Pin `MAJOR.MINOR`, as the examples here do: a new major version can change ports or settings.
 
 ## Configuration
 
@@ -143,7 +210,7 @@ Uses [`DefaultAzureCredential`](https://pkg.go.dev/github.com/Azure/azure-sdk-fo
 
 ### Test against the Let's Encrypt staging CA
 
-Point `ACME_CA_URL` at the staging directory until the ingress rule and DNS are proven. Staging certificates are not trusted by browsers, but the flow is identical and its rate limits are far higher:
+Point `ACME_CA_URL` at the staging directory until the routing and DNS are proven. Staging certificates are not trusted by browsers, but the flow is identical and its rate limits are far higher:
 
 ```bash
 ACME_CA_URL=https://acme-staging-v02.api.letsencrypt.org/directory
@@ -160,7 +227,7 @@ az containerapp job create \
   --name acme-az-aca \
   --resource-group mygroup \
   --environment myenv \
-  --image ghcr.io/emilgruzalski/acme-az-aca:2 \
+  --image ghcr.io/emilgruzalski/acme-az-aca:2.0 \
   --trigger-type Schedule \
   --cron-expression "17 3 * * *" \
   --replica-timeout 900 \
@@ -176,7 +243,7 @@ az containerapp job create \
     AZURE_CLIENT_ID="<identity-client-id>"
 ```
 
-`AZURE_CLIENT_ID` tells `DefaultAzureCredential` which user-assigned identity to use. The cron expression is in UTC; pick an odd minute so that not every deployment hits Let's Encrypt on the hour. A failed run exits with code 1, so it shows up as a failed execution in the job's history, and is tried again at the next schedule — `--replica-retry-limit 0` keeps Container Apps from re-running it straight away, which would only double the failed validations counted against Let's Encrypt's limits. A single run keeps no state between executions, so with notifications on, every failed run sends one email. Bind the certificate to the environment once, as in [Bind the certificate](#bind-the-certificate-in-container-apps).
+`AZURE_CLIENT_ID` tells `DefaultAzureCredential` which user-assigned identity to use. The cron expression is in UTC; pick an odd minute so that not every deployment hits Let's Encrypt on the hour. A failed run exits with code 1, so it shows up as a failed execution in the job's history, and is tried again at the next schedule — `--replica-retry-limit 0` keeps Container Apps from re-running it straight away, which would only double the failed validations counted against Let's Encrypt's limits. A single run keeps no state between executions, so with notifications on, every failed run sends one email. Bind the certificate to the environment once, as in [Bind the certificate](#bind-the-certificate-in-container-apps). The same setup as a template, with the identity and role assignments: [`examples/bicep/job-dns01`](examples/bicep/job-dns01/main.bicep) or [`examples/terraform/job-dns01`](examples/terraform/job-dns01/main.tf).
 
 ### Get an email when a cycle fails
 
@@ -190,6 +257,24 @@ SMTP_PASSWORD=your-app-password   # App Password, not your account password
 
 Notifications go to `SMTP_TO` (default: `EMAIL`) from `SMTP_FROM` (default: `EMAIL`). One message goes out when renewal starts failing, a reminder at most once a day while it keeps failing, and one when it recovers — retries in between send nothing. Port `465` uses implicit TLS; any other port upgrades with STARTTLS when the server offers it. The app refuses to start when notifications are on but the SMTP settings are incomplete. Store `SMTP_PASSWORD` as a Container Apps secret, not a plain environment variable. With `RUN_ONCE` each run starts afresh, so every failed run sends one message.
 
+### Get alerted independently of this tool
+
+The app can only report its own failures while it is running. For an alarm that also covers "the container was deleted" or "the job never ran", subscribe to the Key Vault's own [Event Grid events](https://learn.microsoft.com/azure/event-grid/event-schema-key-vault):
+
+```bash
+az eventgrid event-subscription create \
+  --name acme-cert-events \
+  --source-resource-id "$(az keyvault show --name <keyvault-name> --query id --output tsv)" \
+  --included-event-types Microsoft.KeyVault.CertificateExpired Microsoft.KeyVault.CertificateNewVersionCreated \
+  --endpoint <webhook-url>
+```
+
+- `CertificateNewVersionCreated` fires on every import — the positive signal that a renewal happened.
+- `CertificateExpired` is the last-resort alarm: renewal has been failing for the whole renewal window.
+- Don't alert on `CertificateNearExpiry`. Key Vault raises it 30 days before expiry, which is exactly when renewal of a 90-day certificate begins, so it fires on every healthy cycle.
+
+As a scheduled job, a failed run is also a failed execution: `az containerapp job execution list --name acme-az-aca --resource-group mygroup`.
+
 ### Run locally
 
 ```bash
@@ -200,7 +285,7 @@ docker run -d \
   -e AZURE_CLIENT_ID="<client-id>" \
   -e AZURE_CLIENT_SECRET="<client-secret>" \
   -e AZURE_KEYVAULT_NAME="<keyvault-name>" \
-  ghcr.io/emilgruzalski/acme-az-aca:latest
+  ghcr.io/emilgruzalski/acme-az-aca:2.0
 ```
 
 Port 80 must be publicly reachable for the ACME challenge — running locally without a tunnel won't get you a certificate, but is fine for testing startup and `http://localhost:8081/healthz`.
@@ -213,7 +298,7 @@ docker build -t acme-az-aca .
 
 ## How it works
 
-Runs as a long-lived sidecar alongside your app containers. An ingress rule routes `/.well-known/acme-challenge/*` to this container; everything else hits your apps normally.
+Runs in the same environment as your apps: as a scheduled job with DNS-01, where nothing is routed to it at all, or as a container app of its own with HTTP-01, pictured below. There, an HTTP route configuration on the environment sends `/.well-known/acme-challenge/*` to this container; everything else hits your apps normally.
 
 ```text
                   ┌─ Azure Container Apps Environment ──────────────┐
@@ -251,7 +336,7 @@ The ACME account key is persisted as a Key Vault secret (default name: `acme-acc
 ## Troubleshooting
 
 **HTTP-01 challenge fails**
-Let's Encrypt couldn't reach port 80. Check that the `/.well-known/acme-challenge/*` ingress rule is in place, DNS for all domains resolves to the load balancer, and nothing is blocking inbound port 80.
+Let's Encrypt couldn't reach port 80. Check that the HTTP route configuration sends `/.well-known/acme-challenge/*` to this container and that the domains are bound to it, DNS for all domains resolves to the load balancer, and nothing is blocking inbound port 80.
 
 **DNS-01 fails with `AuthorizationFailed` or the zone is not found**
 The identity lacks **DNS Zone Contributor** on the zone, or `AZURE_SUBSCRIPTION_ID` / `AZURE_RESOURCE_GROUP` point elsewhere. For a delegated subzone set `AZURE_ZONE_NAME`. A propagation timeout usually means the resolver the container uses sees a different (private) view of the zone: set `DNS_RESOLVERS` to public resolvers.
@@ -280,7 +365,7 @@ Still stuck? See [Support](#support).
 - Release images carry SBOM and provenance attestations and are signed with [cosign](https://github.com/sigstore/cosign) (keyless, GitHub OIDC):
 
 ```bash
-cosign verify ghcr.io/emilgruzalski/acme-az-aca:latest \
+cosign verify ghcr.io/emilgruzalski/acme-az-aca:2.0 \
   --certificate-identity-regexp '^https://github\.com/emilgruzalski/acme-az-aca/\.github/workflows/ci\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -292,6 +377,14 @@ cosign verify ghcr.io/emilgruzalski/acme-az-aca:1.2.6 \
   --certificate-identity https://github.com/emilgruzalski/acme-az-aca/.github/workflows/ci.yml@refs/tags/v1.2.6 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
+
+### Least privilege
+
+The identity needs to write certificates and one secret, and with DNS-01 to write TXT records. The built-in roles that allow this are wider than that, so narrow what they are granted *on*:
+
+- **Key Vault.** `Key Vault Certificates Officer` and `Key Vault Secrets Officer` apply to everything in the vault: in a shared vault this identity could read, overwrite and delete every other certificate and secret. Use a vault that holds only these certificates. That is also what Microsoft [recommends](https://learn.microsoft.com/azure/key-vault/general/rbac-guide#best-practices-for-individual-keys-secrets-and-certificates-role-assignments): one vault per application, roles assigned at vault scope rather than on single objects. The environment that serves the certificate only needs `Key Vault Secrets User` there.
+- **DNS.** `DNS Zone Contributor` lets the identity change any record in the zone, not only `_acme-challenge`. If that is too much, keep the role off your real zone: create a small zone used for nothing but challenges (say `acme.example.net`), add a `CNAME` from `_acme-challenge.example.com` to a name in it, grant the role on that zone only and set `AZURE_ZONE_NAME` to it (and `AZURE_RESOURCE_GROUP` to its resource group). The DNS provider follows the `CNAME` and writes the TXT record where it points, and so does Let's Encrypt when it validates. The examples do not set this up, and this project's tests do not cover it.
+- **Without the account key.** Leaving out `Key Vault Secrets Officer` works, at the price of a new Let's Encrypt account on every restart and renewals that no longer count as replacements (see [Renewal timing](#how-it-works)).
 
 To report a vulnerability, follow [SECURITY.md](SECURITY.md) — please do not open a public issue.
 
