@@ -74,8 +74,8 @@ func Get(ctx context.Context, client *azcertificates.Client, certName string) (*
 
 // RenewalReason says why a new certificate must be obtained, or "" when the
 // existing one is fine: it must exist, come from caURL, carry exactly the
-// configured domains (a removed domain counts too), and not expire within
-// renewBeforeDays.
+// configured domains (a removed domain counts too), and not be inside the
+// renewal window (see renewBefore).
 func RenewalReason(e *Existing, domains []string, caURL string, renewBeforeDays int, now time.Time) string {
 	if e == nil {
 		return "no certificate in key vault yet"
@@ -91,10 +91,29 @@ func RenewalReason(e *Existing, domains []string, caURL string, renewBeforeDays 
 	if e.Expires == nil {
 		return "certificate has no expiry attribute"
 	}
-	if renewAt := e.Expires.AddDate(0, 0, -renewBeforeDays); !now.Before(renewAt) {
-		return fmt.Sprintf("expires %s, within %d days", e.Expires.UTC().Format(time.RFC3339), renewBeforeDays)
+	window := renewBefore(e.Leaf, renewBeforeDays)
+	if !now.Before(e.Expires.Add(-window)) {
+		return fmt.Sprintf("expires %s, within the renewal window of %s",
+			e.Expires.UTC().Format(time.RFC3339), window.Round(time.Hour))
 	}
 	return ""
+}
+
+// defaultRenewBefore applies when the lifetime is unknown (no parseable leaf).
+const defaultRenewBefore = 30 * 24 * time.Hour
+
+// renewBefore is how long before expiry to renew. An explicit
+// RENEW_BEFORE_DAYS wins; otherwise it is a third of the certificate's
+// lifetime, which is what Let's Encrypt recommends and stays right as
+// lifetimes shrink: 30 days of a 90-day certificate, 15 of 45, 2 of 6.
+func renewBefore(leaf *x509.Certificate, renewBeforeDays int) time.Duration {
+	if renewBeforeDays > 0 {
+		return time.Duration(renewBeforeDays) * 24 * time.Hour
+	}
+	if leaf == nil || !leaf.NotAfter.After(leaf.NotBefore) {
+		return defaultRenewBefore
+	}
+	return leaf.NotAfter.Sub(leaf.NotBefore) / 3
 }
 
 // domainDiff compares the certificate's SANs with the configured domains,

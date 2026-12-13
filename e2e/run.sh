@@ -79,6 +79,7 @@ expect "cert covers both domains" '.certificates["acme-cert"] | sort == ["dev.ex
 expect "account key stored" '.secrets | index("acme-account-key") != null' "$state"
 expect "cert tagged with its CA" '.tags["acme-cert"]["acme-ca"] == "https://pebble:14000/dir"' "$state"
 expect "/status healthy" '.healthy == true and .last_success != null' "$(app_status)"
+expect "/status reports expiry and next check" '.certificate_expires != null and .next_check != null and .consecutive_failures == 0' "$(app_status)"
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$E2E_APP_PORT/status")
 [ "$code" = 404 ] || fail "/status reachable on the challenge port (HTTP $code)"
 echo "ok: /status not served on the challenge port"
@@ -88,6 +89,7 @@ start_app
 wait_log 'certificate still valid, skipping|certificate renewed|certificate cycle failed'
 assert_log 'acme account key loaded from key vault'
 assert_log 'certificate still valid, skipping'
+assert_log 'renewal info window_start='
 expect "no new import" '.imports == 1' "$(kv_state)"
 
 step "3. a domain missing from the certificate triggers a reissue"
@@ -106,6 +108,8 @@ start_app E2E_DOMAINS=$domains3 E2E_RENEW_BEFORE_DAYS=100
 wait_log 'certificate renewed|certificate cycle failed'
 assert_log 'certificate renewed'
 expect "third import" '.imports == 3' "$(kv_state)"
+compose logs --no-color pebble | grep -q 'is a replacement of' || fail "the renewal order did not replace the previous certificate (ARI)"
+echo "ok: renewal order replaces the previous certificate"
 
 step "5. a domain removed from DOMAINS triggers a reissue"
 start_app E2E_DOMAINS=dev.example.test,prd.example.test E2E_RENEW_BEFORE_DAYS=30

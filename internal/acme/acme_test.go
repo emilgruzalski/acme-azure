@@ -3,11 +3,19 @@ package acme
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	legoacme "github.com/go-acme/lego/v4/acme"
 	"github.com/go-acme/lego/v4/registration"
+
+	"github.com/emilgruzalski/acme-az-aca/internal/config"
 )
 
 func TestChallengeProvider_PresentAndCleanUp(t *testing.T) {
@@ -77,5 +85,81 @@ func TestAcmeUser(t *testing.T) {
 	}
 	if got := u.GetPrivateKey(); got != key {
 		t.Error("GetPrivateKey: mismatch")
+	}
+}
+
+func TestWindowRenewAt(t *testing.T) {
+	start := time.Date(2027, 1, 10, 0, 0, 0, 0, time.UTC)
+	w := Window{Start: start, End: start.Add(48 * time.Hour)}
+
+	seen := map[time.Time]bool{}
+	for serial := int64(1); serial <= 200; serial++ {
+		leaf := &x509.Certificate{SerialNumber: big.NewInt(serial)}
+		at := w.RenewAt(leaf)
+		if at.Before(w.Start) || !at.Before(w.End) {
+			t.Fatalf("serial %d: %s outside [%s, %s)", serial, at, w.Start, w.End)
+		}
+		if again := w.RenewAt(leaf); !again.Equal(at) {
+			t.Fatalf("serial %d: not stable: %s then %s", serial, at, again)
+		}
+		seen[at] = true
+	}
+	if len(seen) < 190 {
+		t.Errorf("only %d distinct renewal times for 200 certificates", len(seen))
+	}
+
+	empty := Window{Start: start, End: start}
+	if at := empty.RenewAt(&x509.Certificate{SerialNumber: big.NewInt(7)}); !at.Equal(start) {
+		t.Errorf("empty window: got %s, want its start", at)
+	}
+}
+
+func TestWindowDue(t *testing.T) {
+	start := time.Date(2027, 1, 10, 0, 0, 0, 0, time.UTC)
+	w := Window{Start: start, End: start.Add(48 * time.Hour)}
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(42)}
+	at := w.RenewAt(leaf)
+	day := 24 * time.Hour
+
+	if w.Due(leaf, at.Add(-3*day), day) {
+		t.Error("due three days early with a daily check")
+	}
+	if !w.Due(leaf, at.Add(-12*time.Hour), day) {
+		t.Error("not due although the renewal time falls before the next check")
+	}
+	if !w.Due(leaf, at.Add(time.Hour), day) {
+		t.Error("not due after the renewal time")
+	}
+	// A window entirely in the past (the CA wants it replaced now).
+	past := Window{Start: start.Add(-30 * day), End: start.Add(-29 * day)}
+	if !past.Due(leaf, start, day) {
+		t.Error("not due for a window in the past")
+	}
+}
+
+func TestOrderRejected(t *testing.T) {
+	malformed := &legoacme.ProblemDetails{Type: "urn:ietf:params:acme:error:malformed"}
+	if !orderRejected(malformed) {
+		t.Error("a bare problem document is a rejected order")
+	}
+	if orderRejected(&legoacme.ProblemDetails{Type: legoacme.RateLimitedErr}) {
+		t.Error("rate limiting must not be retried")
+	}
+	if orderRejected(fmt.Errorf("[example.com] validation: %w", malformed)) {
+		t.Error("a wrapped (per-domain validation) error is not a rejected order")
+	}
+	if orderRejected(errors.New("network down")) {
+		t.Error("a plain error is not a rejected order")
+	}
+}
+
+func TestKeyTypesMatchConfig(t *testing.T) {
+	if len(KeyTypes) != len(config.KeyTypes) {
+		t.Fatalf("acme knows %d key types, config accepts %d", len(KeyTypes), len(config.KeyTypes))
+	}
+	for _, name := range config.KeyTypes {
+		if _, ok := KeyTypes[name]; !ok {
+			t.Errorf("config accepts KEY_TYPE=%s, acme does not map it", name)
+		}
 	}
 }

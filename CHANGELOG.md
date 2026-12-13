@@ -10,6 +10,7 @@ The project is maintained again: the "no longer maintained" notice is gone from 
 
 ### Changed
 
+- `RENEW_BEFORE_DAYS` now defaults to **a third of the certificate's lifetime** instead of a fixed 30 days: unchanged for 90-day certificates, 15 days for the 45-day certificates Let's Encrypt is moving to, 2 days for 6-day ones (a fixed 30 days would reissue those on every cycle). An explicit value is used as is.
 - **Breaking:** HTTP-01 challenges are served on port `8080` (`HTTP_ADDR`) instead of `80`, so the `nonroot` image no longer depends on the runtime allowing unprivileged processes to bind ports below 1024. Set the Container Apps ingress `--target-port 8080`; the public port stays 80.
 - **Breaking:** `/healthz` and `/status` moved to a separate admin listener on port `8081` (`ADMIN_ADDR`), which the ingress does not expose. `/status` reports raw error messages (vault names, CA responses), and until now anyone on the internet could read them. Point liveness probes at `8081`.
 - Failed cycles retry with exponential backoff: `RETRY_INTERVAL` (default 1h), then twice that after each further failure, up to `CHECK_INTERVAL`. A broken ingress rule or DNS record used to cost a failed Let's Encrypt validation, and a notification email, every hour.
@@ -23,9 +24,13 @@ The project is maintained again: the "no longer maintained" notice is gone from 
 
 ### Added
 
+- **ACME Renewal Information** ([RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html), `ARI_ENABLED`, on by default): each cycle asks the CA for its suggested renewal window and renews once the certificate's slot in it is due before the next check, so a CA-initiated early renewal (e.g. ahead of a revocation) is picked up without waiting for the expiry rule. The slot is derived from the certificate's serial number: stable between cycles, spread across certificates. Renewal orders are marked as replacing the current certificate, which Let's Encrypt exempts from rate limits; if the CA rejects that (a certificate issued by another account), the order is retried without it.
+- `KEY_TYPE` (`rsa2048` default, `rsa3072`, `rsa4096`, `ec256`, `ec384`) and `ACME_PROFILE` (e.g. `tlsserver`, `shortlived` at Let's Encrypt).
+- `/status` reports `certificate_expires`, `next_check` and `consecutive_failures`.
 - **DNS-01 challenges** (`CHALLENGE=dns-01`) through Azure DNS (`DNS_PROVIDER=azure`, lego's `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, `AZURE_ZONE_NAME`), authenticated with the same managed identity as Key Vault, or through any DNS behind a webhook (`DNS_PROVIDER=httpreq`). This brings **wildcard certificates** and **internal-only environments**, which neither HTTP-01 nor the managed certificates of Container Apps can serve. `DNS_RESOLVERS` and `DNS_PROPAGATION_WAIT` tune the propagation check. With DNS-01 no public listener is opened. Wildcard domains with HTTP-01 are rejected at startup.
 - **Single-run mode** (`RUN_ONCE=true`) for scheduled Container Apps jobs: one cycle, then exit `0` (certificate valid or renewed) or `1` (cycle failed), with no admin listener.
 - README: binding the Key Vault certificate in Container Apps (environment identity, versionless secret URL, `hostname bind`); troubleshooting now says a rotated certificate is applied within 12 hours, as documented, rather than "a few minutes". When to use this instead of managed certificates, requirements per challenge type, Azure DNS settings, a recipe for a wildcard certificate as a scheduled job, DNS-01 troubleshooting.
+- e2e: the valid-certificate run consults ARI; the renewal order replaces the previous certificate (checked in Pebble's log); `/status` carries the new fields.
 - e2e: a wildcard certificate over DNS-01 in a single run (lego's httpreq provider via the mock, TXT records served by `pebble-challtestsrv`), and a second run that skips the valid certificate.
 - Certificates are imported with an `acme-ca` tag holding the ACME directory URL. When `ACME_CA_URL` changes, typically from the staging to the production CA, the next cycle reissues instead of keeping the still-valid staging certificate. Certificates imported by earlier versions have no tag and are judged as before.
 - `AZURE_KEYVAULT_URL`, the full vault URL, for Key Vaults outside the public cloud (Azure China, Azure Government). `AZURE_KEYVAULT_NAME` still works and assumes `vault.azure.net`.

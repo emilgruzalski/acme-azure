@@ -33,7 +33,7 @@ func TestRenewalReason(t *testing.T) {
 		{"domain removed", &Existing{Leaf: leaf, Expires: &in60d, CA: ca}, []string{"a.example.com"}, "no longer configured [*.wild.example.com]"},
 		{"wildcard is not its subdomain", &Existing{Leaf: leaf, Expires: &in60d, CA: ca}, []string{"a.example.com", "sub.wild.example.com"}, "missing [sub.wild.example.com]"},
 		{"no expiry", &Existing{Leaf: leaf, CA: ca}, domains, "no expiry"},
-		{"inside renewal window", &Existing{Leaf: leaf, Expires: &in10d, CA: ca}, domains, "within 30 days"},
+		{"inside renewal window", &Existing{Leaf: leaf, Expires: &in10d, CA: ca}, domains, "within the renewal window of 720h"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -45,6 +45,47 @@ func TestRenewalReason(t *testing.T) {
 				t.Fatalf("got %q, want it to contain %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRenewBeforeFollowsLifetime(t *testing.T) {
+	issued := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	cert := func(days int) *x509.Certificate {
+		return &x509.Certificate{NotBefore: issued, NotAfter: issued.AddDate(0, 0, days)}
+	}
+	day := 24 * time.Hour
+	tests := []struct {
+		name string
+		leaf *x509.Certificate
+		days int
+		want time.Duration
+	}{
+		{"90-day certificate", cert(90), 0, 30 * day},
+		{"45-day certificate", cert(45), 0, 15 * day},
+		{"6-day certificate", cert(6), 0, 2 * day},
+		{"explicit setting wins", cert(90), 10, 10 * day},
+		{"unknown lifetime", nil, 0, 30 * day},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := renewBefore(tc.leaf, tc.days); got != tc.want {
+				t.Errorf("got %s, want %s", got, tc.want)
+			}
+		})
+	}
+
+	// A 45-day certificate with 20 days left is fine by default, but due
+	// with the old fixed 30 days.
+	leaf := cert(45)
+	leaf.DNSNames = []string{"a.example.com"}
+	expires := leaf.NotAfter
+	now := expires.AddDate(0, 0, -20)
+	e := &Existing{Leaf: leaf, Expires: &expires}
+	if got := RenewalReason(e, leaf.DNSNames, "", 0, now); got != "" {
+		t.Errorf("default threshold: got %q, want no renewal", got)
+	}
+	if got := RenewalReason(e, leaf.DNSNames, "", 30, now); got == "" {
+		t.Error("RENEW_BEFORE_DAYS=30: want renewal")
 	}
 }
 

@@ -145,6 +145,22 @@ func TestLoadConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("key type", func(t *testing.T) {
+		setRequired(t)
+		t.Setenv("KEY_TYPE", " EC256 ")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.KeyType != "ec256" {
+			t.Errorf("KeyType: got %q", cfg.KeyType)
+		}
+		t.Setenv("KEY_TYPE", "ed25519")
+		if _, err := Load(); err == nil {
+			t.Error("expected error: unsupported key type")
+		}
+	})
+
 	t.Run("invalid intervals", func(t *testing.T) {
 		cases := []struct{ key, value string }{
 			{"CHECK_INTERVAL", "0s"},
@@ -181,8 +197,11 @@ func TestLoadConfig(t *testing.T) {
 		if cfg.AccountSecretName != "acme-account-key" {
 			t.Errorf("AccountSecretName default: got %q", cfg.AccountSecretName)
 		}
-		if cfg.RenewBeforeDays != 30 {
-			t.Errorf("RenewBeforeDays default: got %d", cfg.RenewBeforeDays)
+		if cfg.RenewBeforeDays != 0 {
+			t.Errorf("RenewBeforeDays default: got %d, want 0 (a third of the lifetime)", cfg.RenewBeforeDays)
+		}
+		if !cfg.ARIEnabled || cfg.KeyType != "rsa2048" || cfg.ACMEProfile != "" {
+			t.Errorf("ARI/key type/profile defaults: got %v / %q / %q", cfg.ARIEnabled, cfg.KeyType, cfg.ACMEProfile)
 		}
 		if cfg.ACMECAURL != "https://acme-v02.api.letsencrypt.org/directory" {
 			t.Errorf("ACMECAURL default: got %q", cfg.ACMECAURL)

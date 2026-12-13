@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -64,6 +66,8 @@ func run() error {
 		Email:              cfg.Email,
 		CAURL:              cfg.ACMECAURL,
 		AccountKey:         accountKey,
+		KeyType:            cfg.KeyType,
+		Profile:            cfg.ACMEProfile,
 		Challenge:          cfg.Challenge,
 		DNSProvider:        cfg.DNSProvider,
 		DNSResolvers:       cfg.DNSResolvers,
@@ -124,12 +128,14 @@ func run() error {
 		"interval", cfg.CheckInterval,
 		"retry_interval", cfg.RetryInterval,
 		"renew_before_days", cfg.RenewBeforeDays,
+		"ari", cfg.ARIEnabled,
+		"key_type", cfg.KeyType,
 	)
 
 	notifier := notify.New(cfg)
 
 	if cfg.RunOnce {
-		err := processCertificates(ctx, acmeClient, kvClient, cfg)
+		_, err := processCertificates(ctx, acmeClient, kvClient, cfg)
 		notifier.Cycle(cfg.Domains, err)
 		if shutdownErr := shutdown(); shutdownErr != nil {
 			slog.Warn("http server shutdown", "error", shutdownErr)
@@ -146,8 +152,7 @@ func run() error {
 	// randomized times.
 	failures := 0
 	runCheck := func() time.Duration {
-		err := processCertificates(ctx, acmeClient, kvClient, cfg)
-		status.record(err)
+		expires, err := processCertificates(ctx, acmeClient, kvClient, cfg)
 		notifier.Cycle(cfg.Domains, err)
 		if err != nil {
 			failures++
@@ -156,6 +161,7 @@ func run() error {
 			failures = 0
 		}
 		wait := jitter(nextWait(cfg.CheckInterval, cfg.RetryInterval, failures))
+		status.record(err, expires, wait)
 		slog.Info("next certificate check scheduled", "in", wait.Round(time.Second))
 		return wait
 	}
@@ -176,32 +182,90 @@ func run() error {
 	}
 }
 
-func processCertificates(ctx context.Context, acmeClient *acme.Client, kvClient *azcertificates.Client, cfg config.Config) error {
+// processCertificates runs one cycle: renew the certificate if it is due.
+// It returns the expiry of the certificate in Key Vault after the cycle,
+// when known.
+func processCertificates(ctx context.Context, acmeClient *acme.Client, kvClient *azcertificates.Client, cfg config.Config) (*time.Time, error) {
 	existing, err := keyvault.Get(ctx, kvClient, cfg.CertName)
 	if err != nil {
-		return fmt.Errorf("checking renewal: %w", err)
+		return nil, fmt.Errorf("checking renewal: %w", err)
 	}
-	reason := keyvault.RenewalReason(existing, cfg.Domains, cfg.ACMECAURL, cfg.RenewBeforeDays, time.Now())
+	now := time.Now()
+	reason := keyvault.RenewalReason(existing, cfg.Domains, cfg.ACMECAURL, cfg.RenewBeforeDays, now)
+
+	// ARI and the replaces hint only make sense towards the CA that issued
+	// the certificate, which the acme-ca tag records.
+	var sameCA *x509.Certificate
+	if existing != nil && existing.Leaf != nil && existing.CA == cfg.ACMECAURL {
+		sameCA = existing.Leaf
+	}
+	if reason == "" && cfg.ARIEnabled && sameCA != nil {
+		reason = ariReason(acmeClient, sameCA, now, cfg.CheckInterval)
+	}
 	if reason == "" {
 		slog.Info("certificate still valid, skipping", "expires", existing.Expires)
-		return nil
+		return existing.Expires, nil
 	}
 	slog.Info("certificate renewal needed", "reason", reason)
+	var current *time.Time
+	if existing != nil {
+		current = existing.Expires
+	}
 
-	certPEM, keyPEM, err := acmeClient.Obtain(cfg.Domains)
+	certPEM, keyPEM, err := acmeClient.Obtain(cfg.Domains, sameCA)
 	if err != nil {
-		return err
+		return current, err
 	}
 
 	pfxData, err := pfx.Encode(certPEM, keyPEM, cfg.PFXPassword)
 	if err != nil {
-		return fmt.Errorf("converting to PFX: %w", err)
+		return current, fmt.Errorf("converting to PFX: %w", err)
 	}
 
 	if err := keyvault.ImportCertificate(ctx, kvClient, cfg.CertName, pfxData, cfg.PFXPassword, cfg.ACMECAURL); err != nil {
-		return fmt.Errorf("uploading to key vault: %w", err)
+		return current, fmt.Errorf("uploading to key vault: %w", err)
 	}
 
-	slog.Info("certificate renewed", "domains", cfg.Domains)
-	return nil
+	expires := leafExpiry(certPEM)
+	slog.Info("certificate renewed", "domains", cfg.Domains, "expires", expires)
+	return expires, nil
+}
+
+// ariReason asks the CA whether it wants the certificate renewed earlier
+// than its expiry alone would require (ACME Renewal Information), e.g. ahead
+// of a revocation. ARI is advisory: when the CA has none or the request
+// fails, the expiry-based decision stands.
+func ariReason(acmeClient *acme.Client, leaf *x509.Certificate, now time.Time, nextCheck time.Duration) string {
+	window, ok, err := acmeClient.RenewalWindow(leaf)
+	if err != nil {
+		slog.Warn("renewal info unavailable, deciding on expiry alone", "error", err)
+		return ""
+	}
+	if !ok {
+		return ""
+	}
+	renewAt := window.RenewAt(leaf)
+	slog.Info("renewal info", "window_start", window.Start, "window_end", window.End, "renew_at", renewAt)
+	if !window.Due(leaf, now, nextCheck) {
+		return ""
+	}
+	reason := fmt.Sprintf("the CA suggests renewing at %s (ARI window %s to %s)",
+		renewAt.UTC().Format(time.RFC3339), window.Start.UTC().Format(time.RFC3339), window.End.UTC().Format(time.RFC3339))
+	if window.ExplanationURL != "" {
+		reason += ", see " + window.ExplanationURL
+	}
+	return reason
+}
+
+// leafExpiry reads NotAfter from the first certificate of a PEM bundle.
+func leafExpiry(certPEM []byte) *time.Time {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return nil
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil
+	}
+	return &leaf.NotAfter
 }
