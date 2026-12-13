@@ -10,7 +10,7 @@
 
 # Build output
 /bin/
-/acme-az-aca
+/acme-azure
 
 # Test binary, built with `go test -c`
 *.test

@@ -1,10 +1,10 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a security vulnerability
-    url: https://github.com/emilgruzalski/acme-az-aca/security/advisories/new
+    url: https://github.com/emilgruzalski/acme-azure/security/advisories/new
     about: Please report security vulnerabilities privately, not as public issues.
   - name: Troubleshooting
-    url: https://github.com/emilgruzalski/acme-az-aca#troubleshooting
+    url: https://github.com/emilgruzalski/acme-azure#troubleshooting
     about: Common problems with HTTP-01 challenges, Key Vault access and rate limits.
   - name: Azure support
     url: https://azure.microsoft.com/support/options/

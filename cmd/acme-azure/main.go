@@ -1,4 +1,4 @@
-// Command acme-az-aca issues and renews Let's Encrypt certificates for Azure
+// Command acme-azure issues and renews Let's Encrypt certificates for Azure
 // Container Apps and imports them into Azure Key Vault.
 package main
 
@@ -21,11 +21,11 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azcertificates"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 
-	"github.com/emilgruzalski/acme-az-aca/internal/acme"
-	"github.com/emilgruzalski/acme-az-aca/internal/config"
-	"github.com/emilgruzalski/acme-az-aca/internal/keyvault"
-	"github.com/emilgruzalski/acme-az-aca/internal/notify"
-	"github.com/emilgruzalski/acme-az-aca/internal/pfx"
+	"github.com/emilgruzalski/acme-azure/internal/acme"
+	"github.com/emilgruzalski/acme-azure/internal/config"
+	"github.com/emilgruzalski/acme-azure/internal/keyvault"
+	"github.com/emilgruzalski/acme-azure/internal/notify"
+	"github.com/emilgruzalski/acme-azure/internal/pfx"
 )
 
 func main() {

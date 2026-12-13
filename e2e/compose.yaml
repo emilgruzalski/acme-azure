@@ -43,7 +43,7 @@ services:
         aliases: [testkv.vault.azure.net]
 
   app:
-    image: ${E2E_IMAGE:-acme-az-aca:e2e}
+    image: ${E2E_IMAGE:-acme-azure:e2e}
     build: ..
     environment:
       DOMAINS: ${E2E_DOMAINS:-dev.example.test,prd.example.test}

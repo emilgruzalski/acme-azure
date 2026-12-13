@@ -1,6 +1,6 @@
 // Wildcard (or any) certificate over DNS-01 as a scheduled Container Apps job.
 //
-// Creates a user-assigned identity, grants it what acme-az-aca needs on an
+// Creates a user-assigned identity, grants it what acme-azure needs on an
 // existing Key Vault (RBAC permission model) and Azure DNS zone, and runs the
 // image once a day with RUN_ONCE=true. Nothing runs between executions, and
 // no ingress or public endpoint is involved.
@@ -38,7 +38,7 @@ param acmeCaUrl string = 'https://acme-staging-v02.api.letsencrypt.org/directory
 param cronExpression string = '17 3 * * *'
 
 @description('Image to run. Pin a version; the 2.x images listen on 8080/8081 and support DNS-01.')
-param image string = 'ghcr.io/emilgruzalski/acme-az-aca:2.0'
+param image string = 'ghcr.io/emilgruzalski/acme-azure:2.0'
 
 param location string = resourceGroup().location
 
@@ -57,7 +57,7 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
 }
 
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
-  name: 'id-acme-az-aca'
+  name: 'id-acme-azure'
   location: location
 }
 
@@ -75,7 +75,7 @@ resource vaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
 
 // The zone may live in another resource group, hence the module.
 module zoneAccess 'dns-role.bicep' = {
-  name: 'acme-az-aca-dns-role'
+  name: 'acme-azure-dns-role'
   scope: resourceGroup(dnsZoneResourceGroup)
   params: {
     dnsZoneName: dnsZoneName
@@ -84,7 +84,7 @@ module zoneAccess 'dns-role.bicep' = {
 }
 
 resource job 'Microsoft.App/jobs@2025-07-01' = {
-  name: 'acme-az-aca'
+  name: 'acme-azure'
   location: location
   identity: {
     type: 'UserAssigned'
@@ -109,7 +109,7 @@ resource job 'Microsoft.App/jobs@2025-07-01' = {
     template: {
       containers: [
         {
-          name: 'acme-az-aca'
+          name: 'acme-azure'
           image: image
           resources: {
             cpu: json('0.25')

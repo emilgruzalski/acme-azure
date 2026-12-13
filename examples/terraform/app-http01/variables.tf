@@ -44,5 +44,5 @@ variable "acme_ca_url" {
 variable "image" {
   description = "Image to run. Pin a version; the 2.x images listen on 8080/8081."
   type        = string
-  default     = "ghcr.io/emilgruzalski/acme-az-aca:2.0"
+  default     = "ghcr.io/emilgruzalski/acme-azure:2.0"
 }

@@ -1,4 +1,4 @@
-# Contributing to acme-az-aca
+# Contributing to acme-azure
 
 Thank you for your interest in contributing! This project welcomes contributions and suggestions: bug reports, documentation fixes, tests and code changes alike.
 
@@ -13,8 +13,8 @@ This project has adopted a [Code of Conduct](CODE_OF_CONDUCT.md). By participati
 ## Ways to contribute
 
 - **Questions and problems running the container** — see [SUPPORT.md](SUPPORT.md) and the [Troubleshooting](README.md#troubleshooting) section first.
-- **Bugs** — open an issue with the [bug report form](https://github.com/emilgruzalski/acme-az-aca/issues/new?template=bug_report.yml). Search the [existing issues](https://github.com/emilgruzalski/acme-az-aca/issues) before filing a new one.
-- **Feature requests** — open an issue with the [feature request form](https://github.com/emilgruzalski/acme-az-aca/issues/new?template=feature_request.yml) describing the problem you want to solve, not only the solution.
+- **Bugs** — open an issue with the [bug report form](https://github.com/emilgruzalski/acme-azure/issues/new?template=bug_report.yml). Search the [existing issues](https://github.com/emilgruzalski/acme-azure/issues) before filing a new one.
+- **Feature requests** — open an issue with the [feature request form](https://github.com/emilgruzalski/acme-azure/issues/new?template=feature_request.yml) describing the problem you want to solve, not only the solution.
 - **Security vulnerabilities** — **do not open a public issue**. Follow [SECURITY.md](SECURITY.md).
 - **Code and documentation** — pull requests are welcome. For anything larger than a small fix (a new configuration option, a new dependency, a change to the renewal logic or to what is written to Key Vault), please open an issue first so we can agree on the approach before you spend time on it.
 
@@ -38,8 +38,8 @@ go vet ./...                   # static analysis
 gofmt -l .                     # formatting check (prints nothing when clean)
 go mod tidy -diff              # go.mod / go.sum are tidy
 golangci-lint run              # lint
-go build ./cmd/acme-az-aca     # binary
-docker build -t acme-az-aca .  # image
+go build ./cmd/acme-azure     # binary
+docker build -t acme-azure .  # image
 e2e/run.sh                     # end-to-end test (Docker + jq)
 ```
 
@@ -48,7 +48,7 @@ Run them before opening a pull request. CI runs the same checks plus `govulnchec
 ### Layout
 
 ```text
-cmd/acme-az-aca/    entry point: wiring, renewal loop, HTTP server, /status
+cmd/acme-azure/    entry point: wiring, renewal loop, HTTP server, /status
 internal/config/    environment variables → Config, with validation
 internal/acme/      lego client, ACME account, HTTP-01 challenge handler
 internal/keyvault/  renewal decision, ACME account key, certificate import
@@ -118,7 +118,7 @@ Releases are cut by the maintainer:
    git push origin v1.4.0
    ```
 
-3. [CI](.github/workflows/ci.yml) runs all checks on the tag, builds the `linux/amd64` and `linux/arm64` image, pushes it to `ghcr.io/emilgruzalski/acme-az-aca` as `MAJOR.MINOR.PATCH`, `MAJOR.MINOR` and `latest` with SBOM and provenance attestations, signs it with cosign (keyless) and verifies the signature, then creates the GitHub Release with the changelog section as notes and the SPDX SBOM attached.
+3. [CI](.github/workflows/ci.yml) runs all checks on the tag, builds the `linux/amd64` and `linux/arm64` image, pushes it to `ghcr.io/emilgruzalski/acme-azure` as `MAJOR.MINOR.PATCH`, `MAJOR.MINOR` and `latest` with SBOM and provenance attestations, signs it with cosign (keyless) and verifies the signature, then creates the GitHub Release with the changelog section as notes and the SPDX SBOM attached.
 
 The weekly [Security scan](.github/workflows/scan.yml) re-verifies the signature of the published `latest` image and rescans it and the Go dependencies. A red run there means a new CVE affects the released image: fix it on `main` and cut a patch release.
 

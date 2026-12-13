@@ -15,7 +15,7 @@ import (
 	legoacme "github.com/go-acme/lego/v4/acme"
 	"github.com/go-acme/lego/v4/registration"
 
-	"github.com/emilgruzalski/acme-az-aca/internal/config"
+	"github.com/emilgruzalski/acme-azure/internal/config"
 )
 
 func TestChallengeProvider_PresentAndCleanUp(t *testing.T) {

@@ -1,7 +1,7 @@
 // HTTP-01 with a long-running container and rule-based routing.
 //
 // Container Apps has no per-app path rules: sending only
-// /.well-known/acme-challenge/* to acme-az-aca, and everything else to your
+// /.well-known/acme-challenge/* to acme-azure, and everything else to your
 // app, takes an HTTP route configuration on the environment. The custom
 // domains are then bound to that route configuration, not to the app.
 //
@@ -40,7 +40,7 @@ param certificateName string = 'acme-cert'
 param acmeCaUrl string = 'https://acme-staging-v02.api.letsencrypt.org/directory'
 
 @description('Image to run. Pin a version; the 2.x images listen on 8080/8081.')
-param image string = 'ghcr.io/emilgruzalski/acme-az-aca:2.0'
+param image string = 'ghcr.io/emilgruzalski/acme-azure:2.0'
 
 param location string = resourceGroup().location
 
@@ -58,7 +58,7 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
 }
 
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
-  name: 'id-acme-az-aca'
+  name: 'id-acme-azure'
   location: location
 }
 
@@ -75,7 +75,7 @@ resource vaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
 ]
 
 resource acme 'Microsoft.App/containerApps@2025-07-01' = {
-  name: 'acme-az-aca'
+  name: 'acme-azure'
   location: location
   identity: {
     type: 'UserAssigned'
@@ -98,7 +98,7 @@ resource acme 'Microsoft.App/containerApps@2025-07-01' = {
     template: {
       containers: [
         {
-          name: 'acme-az-aca'
+          name: 'acme-azure'
           image: image
           resources: {
             cpu: json('0.25')

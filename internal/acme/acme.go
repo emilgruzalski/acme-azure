@@ -26,7 +26,7 @@ import (
 	"github.com/go-acme/lego/v4/providers/dns/httpreq"
 	"github.com/go-acme/lego/v4/registration"
 
-	"github.com/emilgruzalski/acme-az-aca/internal/config"
+	"github.com/emilgruzalski/acme-azure/internal/config"
 )
 
 type acmeUser struct {

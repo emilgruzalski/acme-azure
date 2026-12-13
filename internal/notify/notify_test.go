@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emilgruzalski/acme-az-aca/internal/config"
+	"github.com/emilgruzalski/acme-azure/internal/config"
 )
 
 func TestNotifierMailsStreaksNotAttempts(t *testing.T) {
@@ -80,7 +80,7 @@ func TestMessageHeaders(t *testing.T) {
 	for _, want := range []string{
 		"Date: Sun, 13 Dec 2026 12:00:00 +0000\r\n",
 		"@example.com>\r\n",
-		"Subject: [acme-az-aca] Subj\r\n",
+		"Subject: [acme-azure] Subj\r\n",
 		"\r\n\r\nline1\r\nline2\r\n",
 	} {
 		if !strings.Contains(msg, want) {
