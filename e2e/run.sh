@@ -143,7 +143,34 @@ compose start pebble >/dev/null
 wait_log 'certificate renewed' 120
 expect "/status healthy again" '.healthy == true' "$(app_status)"
 
-step "8. SIGTERM shuts down cleanly"
+step "8. DNS-01 issues a wildcard certificate in a single run (RUN_ONCE)"
+start_app E2E_CHALLENGE=dns-01 E2E_RUN_ONCE=true E2E_CERT_NAME=wildcard \
+  E2E_DOMAINS='*.example.test,example.test'
+deadline=$((SECONDS + 120))
+until [ "$(docker inspect "$(compose ps -aq app)" --format '{{.State.Status}}')" = exited ]; do
+  [ $SECONDS -lt $deadline ] || fail "single run did not exit"
+  sleep 1
+done
+code=$(docker inspect "$(compose ps -aq app)" --format '{{.State.ExitCode}}')
+[ "$code" = 0 ] || fail "single run exit code $code"
+assert_log 'single run finished'
+if log_has 'http server listening'; then
+  fail "DNS-01 single run opened a listener"
+fi
+state=$(kv_state)
+expect "wildcard cert imported" '.certificates["wildcard"] | sort == ["*.example.test","example.test"]' "$state"
+expect "TXT records set and cleared" '.dns_calls >= 4' "$state"
+
+step "9. a single run with a valid certificate exits 0 without issuing"
+start_app E2E_CHALLENGE=dns-01 E2E_RUN_ONCE=true E2E_CERT_NAME=wildcard \
+  E2E_DOMAINS='*.example.test,example.test'
+wait_log 'single run finished|certificate cycle failed' 60
+assert_log 'certificate still valid, skipping'
+expect "no new import" '.imports == 2' "$(kv_state)"
+
+step "10. SIGTERM shuts down cleanly"
+start_app E2E_CERT_NAME=wildcard E2E_CHALLENGE=dns-01 E2E_DOMAINS='*.example.test,example.test'
+wait_log 'next certificate check scheduled' 60
 compose stop app >/dev/null
 wait_log 'shutting down' 10
 code=$(docker inspect "$(compose ps -aq app)" --format '{{.State.ExitCode}}')

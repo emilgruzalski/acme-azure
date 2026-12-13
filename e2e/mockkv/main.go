@@ -40,19 +40,22 @@ const (
 
 type vault struct {
 	host       string
+	dnsAPI     string // pebble-challtestsrv management API
 	pebbleRoot string // URL of Pebble's current root
 	pebbleCA   string // path to the CA for Pebble's HTTPS API
 
-	mu      sync.Mutex
-	certs   map[string]*x509.Certificate
-	tags    map[string]map[string]string
-	secrets map[string]string
-	imports int
+	mu       sync.Mutex
+	certs    map[string]*x509.Certificate
+	tags     map[string]map[string]string
+	secrets  map[string]string
+	imports  int
+	dnsCalls int
 }
 
 func main() {
 	v := &vault{
 		host:       mustEnv("KV_HOST"),
+		dnsAPI:     mustEnv("DNS_API_URL"),
 		pebbleRoot: mustEnv("PEBBLE_ROOT_URL"),
 		pebbleCA:   mustEnv("PEBBLE_CA"),
 		certs:      map[string]*x509.Certificate{},
@@ -68,6 +71,8 @@ func main() {
 	identity := http.NewServeMux()
 	identity.HandleFunc("GET /msi/token", v.token)
 	identity.HandleFunc("GET /e2e/state", v.state)
+	identity.HandleFunc("POST /dns/present", v.dnsRecord("/set-txt"))
+	identity.HandleFunc("POST /dns/cleanup", v.dnsRecord("/clear-txt"))
 	go func() { log.Fatal(http.ListenAndServe(":8081", identity)) }()
 
 	srv := &http.Server{
@@ -137,6 +142,34 @@ func (v *vault) token(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// dnsRecord implements lego's httpreq DNS provider (default mode) on top of
+// pebble-challtestsrv, which serves the TXT records Pebble validates DNS-01
+// against: {"fqdn","value"} in, {"host","value"} to challtestsrv.
+func (v *vault) dnsRecord(path string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			FQDN  string `json:"fqdn"`
+			Value string `json:"value"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		payload, _ := json.Marshal(map[string]string{"host": body.FQDN, "value": body.Value})
+		resp, err := http.Post(v.dnsAPI+path, "application/json", strings.NewReader(string(payload)))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		log.Printf("dns %s %s: %s", path, body.FQDN, resp.Status)
+		v.mu.Lock()
+		v.dnsCalls++
+		v.mu.Unlock()
+		w.WriteHeader(resp.StatusCode)
+	}
+}
+
 func (v *vault) state(w http.ResponseWriter, _ *http.Request) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -148,7 +181,7 @@ func (v *vault) state(w http.ResponseWriter, _ *http.Request) {
 	for name := range v.secrets {
 		secrets = append(secrets, name)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"imports": v.imports, "certificates": certs, "tags": v.tags, "secrets": secrets})
+	writeJSON(w, http.StatusOK, map[string]any{"imports": v.imports, "dns_calls": v.dnsCalls, "certificates": certs, "tags": v.tags, "secrets": secrets})
 }
 
 func (v *vault) keyVault(w http.ResponseWriter, r *http.Request) {

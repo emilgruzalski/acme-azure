@@ -36,6 +36,20 @@ type Config struct {
 	// account on every start.
 	AccountSecretName string `envconfig:"ACME_ACCOUNT_SECRET_NAME" default:"acme-account-key"`
 
+	// Challenge type: http-01 (default) serves tokens on HTTPAddr; dns-01
+	// writes TXT records through DNSProvider and needs no ingress, so it
+	// works for wildcard domains and internal-only environments.
+	Challenge   string `envconfig:"CHALLENGE" default:"http-01"`
+	DNSProvider string `envconfig:"DNS_PROVIDER" default:"azure"`
+	// DNSResolvers overrides the resolvers used to check propagation
+	// (host or host:port); DNSPropagationWait skips the check and waits.
+	DNSResolvers       []string      `envconfig:"DNS_RESOLVERS"`
+	DNSPropagationWait time.Duration `envconfig:"DNS_PROPAGATION_WAIT"`
+
+	// RunOnce runs a single cycle and exits: 0 when the certificate is
+	// valid or renewed, 1 when the cycle failed. For Container Apps jobs.
+	RunOnce bool `envconfig:"RUN_ONCE" default:"false"`
+
 	// Listeners: HTTP-01 challenges on HTTPAddr (the ingress target port),
 	// /healthz and /status on AdminAddr, which is not exposed by the ingress.
 	HTTPAddr  string `envconfig:"HTTP_ADDR" default:":8080"`
@@ -50,6 +64,19 @@ type Config struct {
 	SMTPFrom      string `envconfig:"SMTP_FROM"`
 	SMTPTo        string `envconfig:"SMTP_TO"`
 }
+
+// Challenge types and DNS providers.
+const (
+	ChallengeHTTP01 = "http-01"
+	ChallengeDNS01  = "dns-01"
+
+	// DNSProviderAzure is Azure DNS, configured by lego's AZURE_* variables
+	// (AZURE_SUBSCRIPTION_ID, AZURE_RESOURCE_GROUP, AZURE_ZONE_NAME, ...).
+	DNSProviderAzure = "azure"
+	// DNSProviderHTTPReq posts records to a webhook (HTTPREQ_ENDPOINT), for
+	// DNS hosted elsewhere.
+	DNSProviderHTTPReq = "httpreq"
+)
 
 // VaultURL is the Key Vault endpoint the clients talk to.
 func (c Config) VaultURL() string {
@@ -66,6 +93,8 @@ func Load() (Config, error) {
 		return cfg, err
 	}
 	cfg.Domains = normalizeDomains(cfg.Domains)
+	cfg.Challenge = strings.ToLower(strings.TrimSpace(cfg.Challenge))
+	cfg.DNSProvider = strings.ToLower(strings.TrimSpace(cfg.DNSProvider))
 	if cfg.SMTPFrom == "" {
 		cfg.SMTPFrom = cfg.Email
 	}
@@ -96,6 +125,23 @@ func (c Config) validate() error {
 		return fmt.Errorf("HTTP_ADDR and ADMIN_ADDR must not be empty")
 	case c.HTTPAddr == c.AdminAddr:
 		return fmt.Errorf("HTTP_ADDR and ADMIN_ADDR must differ: /status must not be reachable through the ingress")
+	}
+	switch c.Challenge {
+	case ChallengeHTTP01:
+		for _, d := range c.Domains {
+			if strings.HasPrefix(d, "*.") {
+				return fmt.Errorf("wildcard domain %q needs CHALLENGE=dns-01", d)
+			}
+		}
+	case ChallengeDNS01:
+		if c.DNSProvider != DNSProviderAzure && c.DNSProvider != DNSProviderHTTPReq {
+			return fmt.Errorf("DNS_PROVIDER must be %q or %q, got %q", DNSProviderAzure, DNSProviderHTTPReq, c.DNSProvider)
+		}
+	default:
+		return fmt.Errorf("CHALLENGE must be %q or %q, got %q", ChallengeHTTP01, ChallengeDNS01, c.Challenge)
+	}
+	if c.DNSPropagationWait < 0 {
+		return fmt.Errorf("DNS_PROPAGATION_WAIT must not be negative, got %s", c.DNSPropagationWait)
 	}
 	if c.NotifyEnabled {
 		switch {

@@ -1,7 +1,8 @@
 # End-to-end test environment, driven by run.sh. The app image is built from
 # the repo Dockerfile and runs unchanged; only its endpoints are redirected:
 #   - ACME CA        -> Pebble, validating HTTP-01 on the app's port 8080
-#   - DNS            -> challtestsrv, resolving every name to the app
+#   - DNS            -> challtestsrv, resolving every name to the app and
+#                       serving DNS-01 TXT records set through mockkv
 #   - Key Vault + MI -> mockkv, aliased as testkv.vault.azure.net
 name: acme-e2e
 
@@ -27,6 +28,7 @@ services:
     build: ./mockkv
     environment:
       KV_HOST: testkv.vault.azure.net
+      DNS_API_URL: http://10.30.0.3:8055
       CA_OUT: /shared/mockkv-ca.pem
       PEBBLE_ROOT_URL: https://pebble:15000/roots/0
       PEBBLE_CA: /pebble.minica.pem
@@ -50,6 +52,15 @@ services:
       ACME_CA_URL: https://pebble:14000/dir
       RENEW_BEFORE_DAYS: ${E2E_RENEW_BEFORE_DAYS:-30}
       RETRY_INTERVAL: ${E2E_RETRY_INTERVAL:-1h}
+      AZURE_CERT_NAME: ${E2E_CERT_NAME:-acme-cert}
+      CHALLENGE: ${E2E_CHALLENGE:-http-01}
+      RUN_ONCE: ${E2E_RUN_ONCE:-false}
+      # DNS-01: lego's httpreq provider against mockkv, which forwards the
+      # TXT records to challtestsrv. challtestsrv answers no SOA queries, so
+      # lego cannot find the zone to check propagation: wait instead.
+      DNS_PROVIDER: httpreq
+      HTTPREQ_ENDPOINT: http://10.30.0.4:8081/dns
+      DNS_PROPAGATION_WAIT: 2s
       # Managed identity the way Container Apps provides it.
       IDENTITY_ENDPOINT: http://10.30.0.4:8081/msi/token
       IDENTITY_HEADER: e2e-identity-header

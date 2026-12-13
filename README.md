@@ -9,16 +9,28 @@ A sidecar container that keeps **Let's Encrypt certificates for Azure Container 
 
 Use it to serve your own domains on Container Apps with free, automatically renewed certificates — without a cron job, a VM or certificates copied around by hand.
 
+**When to use it instead of the [managed certificates](https://learn.microsoft.com/azure/container-apps/custom-domains-managed-certificates) built into Container Apps:** those are free and need nothing running, so prefer them when they fit. Reach for acme-az-aca when you need what they don't do — **wildcard certificates**, **internal (VNet-only) environments** that Let's Encrypt cannot reach over HTTP, or a certificate in **Key Vault** you can also bind to Application Gateway, Front Door or anything else. Those cases use DNS-01 against Azure DNS and run as a **scheduled Container Apps job**: no ingress, no open port, nothing running between renewals.
+
 - **Hands-off renewal** — checks Key Vault every 24 hours and renews 30 days before expiry, as soon as `DOMAINS` changes (added or removed) or when `ACME_CA_URL` points at another CA; failed cycles retry with exponential backoff from one hour, and the outcome of the last one is reported at `/status`.
 - **Key Vault native** — PEM → PFX conversion in memory (RSA and ECDSA, no OpenSSL), imported straight into Key Vault; the ACME account key is kept there too, so restarts reuse the same Let's Encrypt account.
+- **Two challenge types** — HTTP-01 served by a long-running container, or DNS-01 through Azure DNS (or any DNS behind a webhook) for wildcard and internal-only domains, as a long-running container or a single run per schedule (`RUN_ONCE`).
 - **Locked down** — distroless `nonroot` multi-arch image, managed identity authentication, cosign-signed releases with SBOM and provenance attestations.
 
 ## Requirements
 
 - An Azure Key Vault and a managed identity (or service principal) with **Key Vault Certificates Officer** on it — plus **Key Vault Secrets Officer** for ACME account persistence (recommended; without it a new Let's Encrypt account is registered on every restart).
-- Port 80 publicly reachable from the internet, so Let's Encrypt can reach the ingress for HTTP-01. The ingress forwards it to the container's port 8080.
+
+For **HTTP-01** (default):
+
+- Port 80 publicly reachable from the internet, so Let's Encrypt can reach the ingress. The ingress forwards it to the container's port 8080.
 - DNS for every domain in `DOMAINS` pointing to the Container Apps environment's load balancer.
 - Exactly **one replica** — HTTP-01 challenge tokens are held in memory, so a second replica would answer challenges with 404.
+- No wildcard domains: Let's Encrypt only issues those over DNS-01.
+
+For **DNS-01** (`CHALLENGE=dns-01`):
+
+- The domains' zone hosted in **Azure DNS**, and **DNS Zone Contributor** on that zone for the same identity. For DNS hosted elsewhere, a webhook that creates and deletes TXT records (`DNS_PROVIDER=httpreq`).
+- Nothing else: no ingress, no public endpoint, any number of replicas or a scheduled job.
 
 ## Quick start
 
@@ -41,6 +53,24 @@ az containerapp create \
 
 > [!IMPORTANT]
 > Set up the ingress rule routing `/.well-known/acme-challenge/*` to this container **before** the first certificate run. Without it the HTTP-01 challenge times out and you burn Let's Encrypt rate limits (5 failed validations per domain per hour, 5 duplicate certificates per week). Try it against the [staging CA](#test-against-the-lets-encrypt-staging-ca) first.
+
+### Bind the certificate in Container Apps
+
+Once the first certificate is in Key Vault, add it to the Container Apps environment as a Key Vault reference — once; renewals are picked up from Key Vault from then on. The environment reads it with its own identity, which needs **Key Vault Secrets User** on the vault:
+
+```bash
+az containerapp env identity assign --name myenv --resource-group mygroup --system-assigned
+az containerapp env certificate upload \
+  --name myenv \
+  --resource-group mygroup \
+  --certificate-name acme-cert \
+  --akv-url "https://<keyvault-name>.vault.azure.net/secrets/acme-cert" \
+  --identity system
+az containerapp hostname bind --name myapp --resource-group mygroup \
+  --hostname dev.example.com --environment myenv --certificate acme-cert
+```
+
+The `--akv-url` is the versionless secret URL of the certificate (Key Vault exposes every certificate as a secret of the same name), so each renewal is picked up without touching the binding. Container Apps applies a rotated certificate [within 12 hours](https://learn.microsoft.com/azure/container-apps/key-vault-certificates-manage#rotate-certificates), well inside the 30-day renewal window.
 
 Release images are published to `ghcr.io/emilgruzalski/acme-az-aca` on every version tag, as a multi-arch manifest for `linux/amd64` and `linux/arm64`, tagged `MAJOR.MINOR.PATCH`, `MAJOR.MINOR` and `latest`.
 
@@ -66,6 +96,11 @@ Release images are published to `ghcr.io/emilgruzalski/acme-az-aca` on every ver
 | `RENEW_BEFORE_DAYS` | `30` | Days before expiry to trigger renewal |
 | `ACME_CA_URL` | Let's Encrypt production directory | ACME directory URL — point at the Let's Encrypt staging endpoint when testing |
 | `PFX_PASSWORD` | *(empty)* | PFX password |
+| `CHALLENGE` | `http-01` | `http-01`, or `dns-01` for wildcard and internal-only domains |
+| `DNS_PROVIDER` | `azure` | DNS-01 only: `azure` (Azure DNS, see below) or `httpreq` (a webhook, configured by lego's [`HTTPREQ_*` variables](https://go-acme.github.io/lego/dns/httpreq/)) |
+| `DNS_RESOLVERS` | system resolvers | DNS-01 only: comma-separated resolvers (`host` or `host:port`) for the propagation check, e.g. when the system resolver sees a split-horizon view |
+| `DNS_PROPAGATION_WAIT` | — | DNS-01 only: skip the propagation check and wait this long instead (Go duration) |
+| `RUN_ONCE` | `false` | Run a single cycle and exit — `0` when the certificate is valid or was renewed, `1` when the cycle failed. For scheduled Container Apps jobs |
 | `HTTP_ADDR` | `:8080` | Listen address for HTTP-01 challenges — the ingress target port |
 | `ADMIN_ADDR` | `:8081` | Listen address for `/healthz` and `/status`; keep it off the ingress |
 | `NOTIFY_EMAIL_ENABLED` | `false` | Enable SMTP error notifications |
@@ -75,6 +110,17 @@ Release images are published to `ghcr.io/emilgruzalski/acme-az-aca` on every ver
 | `SMTP_PASSWORD` | — | SMTP password |
 | `SMTP_FROM` | `$EMAIL` | Notification sender address |
 | `SMTP_TO` | `$EMAIL` | Notification recipient address |
+
+### Azure DNS (DNS-01)
+
+With `CHALLENGE=dns-01` and the default `DNS_PROVIDER=azure`, records are written with lego's [Azure DNS provider](https://go-acme.github.io/lego/dns/azuredns/), configured by its own variables and authenticated with the same managed identity as Key Vault:
+
+| Variable | Description |
+| --- | --- |
+| `AZURE_SUBSCRIPTION_ID` | Subscription holding the DNS zone |
+| `AZURE_RESOURCE_GROUP` | Resource group of the DNS zone |
+| `AZURE_ZONE_NAME` | Zone name, when it can't be derived from the domain (e.g. a delegated subzone) |
+| `AZURE_ENVIRONMENT` | `public` (default), `china` or `usgovernment` |
 
 ### Authentication
 
@@ -102,6 +148,33 @@ ACME_CA_URL=https://acme-staging-v02.api.letsencrypt.org/directory
 
 To switch to production, remove the variable. Every certificate is tagged in Key Vault with the directory it came from (`acme-ca`), so the next cycle sees the staging certificate and replaces it. Certificates imported before 2.0.0 have no tag: delete the staging one or set a new `AZURE_CERT_NAME`.
 
+### Wildcard certificate as a scheduled job (DNS-01)
+
+A daily job checks the certificate and renews it when due; between runs nothing is running. Give a user-assigned identity **Key Vault Certificates Officer** and **Key Vault Secrets Officer** on the vault and **DNS Zone Contributor** on the zone, then:
+
+```bash
+az containerapp job create \
+  --name acme-az-aca \
+  --resource-group mygroup \
+  --environment myenv \
+  --image ghcr.io/emilgruzalski/acme-az-aca:2 \
+  --trigger-type Schedule \
+  --cron-expression "17 3 * * *" \
+  --replica-timeout 900 \
+  --replica-retry-limit 0 \
+  --mi-user-assigned <identity-resource-id> \
+  --env-vars \
+    DOMAINS="*.example.com,example.com" \
+    CHALLENGE=dns-01 \
+    RUN_ONCE=true \
+    AZURE_KEYVAULT_NAME="<keyvault-name>" \
+    AZURE_SUBSCRIPTION_ID="<subscription-id>" \
+    AZURE_RESOURCE_GROUP="<dns-zone-resource-group>" \
+    AZURE_CLIENT_ID="<identity-client-id>"
+```
+
+`AZURE_CLIENT_ID` tells `DefaultAzureCredential` which user-assigned identity to use. The cron expression is in UTC; pick an odd minute so that not every deployment hits Let's Encrypt on the hour. A failed run exits with code 1, so it shows up as a failed execution in the job's history, and is tried again at the next schedule — `--replica-retry-limit 0` keeps Container Apps from re-running it straight away, which would only double the failed validations counted against Let's Encrypt's limits. A single run keeps no state between executions, so with notifications on, every failed run sends one email. Bind the certificate to the environment once, as in [Bind the certificate](#bind-the-certificate-in-container-apps).
+
 ### Get an email when a cycle fails
 
 ```bash
@@ -112,7 +185,7 @@ SMTP_USERNAME=your-email@gmail.com
 SMTP_PASSWORD=your-app-password   # App Password, not your account password
 ```
 
-Notifications go to `SMTP_TO` (default: `EMAIL`) from `SMTP_FROM` (default: `EMAIL`). One message goes out when renewal starts failing, a reminder at most once a day while it keeps failing, and one when it recovers — retries in between send nothing. Port `465` uses implicit TLS; any other port upgrades with STARTTLS when the server offers it. The app refuses to start when notifications are on but the SMTP settings are incomplete. Store `SMTP_PASSWORD` as a Container Apps secret, not a plain environment variable.
+Notifications go to `SMTP_TO` (default: `EMAIL`) from `SMTP_FROM` (default: `EMAIL`). One message goes out when renewal starts failing, a reminder at most once a day while it keeps failing, and one when it recovers — retries in between send nothing. Port `465` uses implicit TLS; any other port upgrades with STARTTLS when the server offers it. The app refuses to start when notifications are on but the SMTP settings are incomplete. Store `SMTP_PASSWORD` as a Container Apps secret, not a plain environment variable. With `RUN_ONCE` each run starts afresh, so every failed run sends one message.
 
 ### Run locally
 
@@ -159,12 +232,12 @@ Runs as a long-lived sidecar alongside your app containers. An ingress rule rout
 On each cycle (default: 24h):
 
 1. Check the certificate in Key Vault — renew when it is missing, came from another ACME directory, its names differ from `DOMAINS` (one added or removed), or it expires within the threshold (default: 30 days); otherwise skip and sleep. The log line `certificate renewal needed` says which. A transient Key Vault error aborts the cycle instead of triggering a needless reissue.
-2. Request a new certificate from Let's Encrypt via ACME HTTP-01.
-3. Let's Encrypt calls `http://<domain>/.well-known/acme-challenge/<token>` — the ingress routes it here, and the container responds with the token.
+2. Request a new certificate from Let's Encrypt.
+3. Prove control of each domain. With HTTP-01, Let's Encrypt calls `http://<domain>/.well-known/acme-challenge/<token>` — the ingress routes it here, and the container responds with the token. With DNS-01, a TXT record `_acme-challenge.<domain>` is created in Azure DNS, checked for propagation, and deleted once validated.
 4. Convert PEM → PFX in memory (no OpenSSL, handles RSA and ECDSA).
-5. Import the PFX into Key Vault, tagged `acme-ca=<directory URL>`. Container Apps picks it up for custom domain bindings.
+5. Import the PFX into Key Vault, tagged `acme-ca=<directory URL>`. Container Apps picks it up for custom domain bindings within 12 hours.
 
-If any step fails, an error notification goes out (when SMTP is configured) and the cycle retries after `RETRY_INTERVAL` (default: 1h), then 2h, 4h and so on up to the check interval, so a broken ingress or DNS record costs a few failed validations a day rather than one an hour. Nothing is contacted at startup: the ACME account key is read from Key Vault, the CA's directory fetched and the account registered by the first cycle that needs them, so a Key Vault or CA outage when the container starts is retried the same way instead of crash-looping. All waits are randomized by ±10% (a 24h interval lands anywhere between 21.6h and 26.4h), so instances started together, such as several apps rolled out by one pipeline, drift apart instead of contacting Let's Encrypt at the same moment every day. The outcome of the last cycle is exposed as JSON at `/status`.
+If any step fails, an error notification goes out (when SMTP is configured) and the cycle retries after `RETRY_INTERVAL` (default: 1h), then 2h, 4h and so on up to the check interval, so a broken ingress or DNS record costs a few failed validations a day rather than one an hour. Nothing is contacted at startup: the ACME account key is read from Key Vault, the CA's directory fetched, the DNS provider set up (the Azure one looks your zones up in Azure Resource Graph) and the account registered by the first cycle that needs them, so a Key Vault, CA or Azure outage when the container starts is retried the same way instead of crash-looping. All waits are randomized by ±10% (a 24h interval lands anywhere between 21.6h and 26.4h), so instances started together, such as several apps rolled out by one pipeline, drift apart instead of contacting Let's Encrypt at the same moment every day. The outcome of the last cycle is exposed as JSON at `/status`.
 
 The ACME account key is persisted as a Key Vault secret (default name: `acme-account-key`), so restarts reuse the same Let's Encrypt account instead of registering a new one each time — Let's Encrypt rate-limits new registrations per IP.
 
@@ -173,6 +246,9 @@ The ACME account key is persisted as a Key Vault secret (default name: `acme-acc
 **HTTP-01 challenge fails**
 Let's Encrypt couldn't reach port 80. Check that the `/.well-known/acme-challenge/*` ingress rule is in place, DNS for all domains resolves to the load balancer, and nothing is blocking inbound port 80.
 
+**DNS-01 fails with `AuthorizationFailed` or the zone is not found**
+The identity lacks **DNS Zone Contributor** on the zone, or `AZURE_SUBSCRIPTION_ID` / `AZURE_RESOURCE_GROUP` point elsewhere. For a delegated subzone set `AZURE_ZONE_NAME`. A propagation timeout usually means the resolver the container uses sees a different (private) view of the zone: set `DNS_RESOLVERS` to public resolvers.
+
 **Key Vault access denied**
 The identity (managed or service principal) is missing the `Key Vault Certificates Officer` role assignment on the vault. If the vault is still on the legacy access policy model, the equivalent permissions are `get` and `import` on certificates. A warning about the ACME account key means the identity additionally lacks `Key Vault Secrets Officer` (`get`/`set` on secrets) — renewal still works, but each restart registers a new Let's Encrypt account. Only a permission error (403) falls back like this; any other failure reading the key fails the cycle and is retried, so an outage never switches accounts behind your back.
 
@@ -180,7 +256,7 @@ The identity (managed or service principal) is missing the `Key Vault Certificat
 `GET :8081/status` (from inside the environment, or with `docker run -p 8081:8081` locally) returns the outcome of the last renewal cycle as JSON (`healthy`, `last_check`, `last_success`, `last_error`). `/healthz` is a pure liveness probe and always returns 200 while the process runs.
 
 **Certificate not updating in Container Apps**
-The import itself usually succeeds — a `certificate renewed` line in the container logs confirms it, while a failed import logs `certificate cycle failed` with `uploading to key vault: …`. The Container Apps custom domain binding can take a few minutes to refresh after the import.
+The import itself usually succeeds — a `certificate renewed` line in the container logs confirms it, while a failed import logs `certificate cycle failed` with `uploading to key vault: …`. Container Apps picks up a rotated Key Vault certificate within 12 hours of the import; the binding must reference the versionless secret URL (see [Bind the certificate](#bind-the-certificate-in-container-apps)).
 
 **Hitting Let's Encrypt rate limits**
 5 failed validations per domain per hour, 5 duplicate certificates per week. Test against the [staging CA](#test-against-the-lets-encrypt-staging-ca) first.

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -56,54 +57,93 @@ func run() error {
 		return fmt.Errorf("key vault secrets client: %w", err)
 	}
 
-	// Nothing below talks to Key Vault or the CA yet: the account key, the
-	// CA's directory and the registration are fetched by the first cycle and
-	// retried by the next one, so an outage at startup is not fatal.
-	acmeClient, challenge := acme.New(acme.Options{
+	// Nothing below talks to Key Vault, the CA or Azure DNS yet: the account
+	// key, the CA's directory, the DNS provider and the registration are set
+	// up by the first cycle and retried by the next one, so an outage at
+	// startup is not fatal.
+	acmeClient, httpChallenge := acme.New(acme.Options{
 		Email: cfg.Email,
 		CAURL: cfg.ACMECAURL,
 		AccountKey: func(ctx context.Context) (crypto.PrivateKey, error) {
 			return keyvault.AccountKey(ctx, secretsClient, cfg.AccountSecretName)
 		},
+		Challenge:          cfg.Challenge,
+		DNSProvider:        cfg.DNSProvider,
+		DNSResolvers:       cfg.DNSResolvers,
+		DNSPropagationWait: cfg.DNSPropagationWait,
 	})
 
-	// Challenges are served on the ingress target port; health and status
-	// on a separate port the ingress does not expose, so /status error
-	// details (vault names, CA responses) stay inside the environment.
+	// HTTP-01 tokens are served on the ingress target port; health and
+	// status on a separate port the ingress does not expose, so /status error
+	// details (vault names, CA responses) stay inside the environment. A
+	// single run (RUN_ONCE) has no use for the admin endpoints, and DNS-01
+	// needs no public listener at all.
+	var servers []*http.Server
+	if httpChallenge != nil {
+		public := http.NewServeMux()
+		public.Handle("/.well-known/acme-challenge/", httpChallenge)
+		servers = append(servers, &http.Server{Addr: cfg.HTTPAddr, Handler: public, ReadHeaderTimeout: 10 * time.Second})
+	}
 	status := &cycleStatus{}
-	admin := http.NewServeMux()
-	admin.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	})
-	admin.Handle("/status", status)
-	public := http.NewServeMux()
-	public.Handle("/.well-known/acme-challenge/", challenge)
-
-	servers := []*http.Server{
-		{Addr: cfg.HTTPAddr, Handler: public, ReadHeaderTimeout: 10 * time.Second},
-		{Addr: cfg.AdminAddr, Handler: admin, ReadHeaderTimeout: 10 * time.Second},
+	if !cfg.RunOnce {
+		admin := http.NewServeMux()
+		admin.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		})
+		admin.Handle("/status", status)
+		servers = append(servers, &http.Server{Addr: cfg.AdminAddr, Handler: admin, ReadHeaderTimeout: 10 * time.Second})
 	}
 	serverErr := make(chan error, len(servers))
 	for _, srv := range servers {
+		ln, err := net.Listen("tcp", srv.Addr)
+		if err != nil {
+			return fmt.Errorf("http server: %w", err)
+		}
 		go func() {
-			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				serverErr <- fmt.Errorf("%s: %w", srv.Addr, err)
 			}
 		}()
+		slog.Info("http server listening", "addr", srv.Addr)
 	}
-	slog.Info("http servers listening", "challenges", cfg.HTTPAddr, "admin", cfg.AdminAddr)
+	shutdown := func() error {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		var errs []error
+		for _, srv := range servers {
+			errs = append(errs, srv.Shutdown(shutdownCtx))
+		}
+		return errors.Join(errs...)
+	}
+
 	slog.Info("certificate manager started",
 		"domains", cfg.Domains,
+		"challenge", cfg.Challenge,
+		"run_once", cfg.RunOnce,
 		"interval", cfg.CheckInterval,
 		"retry_interval", cfg.RetryInterval,
 		"renew_before_days", cfg.RenewBeforeDays,
 	)
 
+	notifier := notify.New(cfg)
+
+	if cfg.RunOnce {
+		err := processCertificates(ctx, acmeClient, kvClient, cfg)
+		notifier.Cycle(cfg.Domains, err)
+		if shutdownErr := shutdown(); shutdownErr != nil {
+			slog.Warn("http server shutdown", "error", shutdownErr)
+		}
+		if err != nil {
+			return fmt.Errorf("certificate cycle failed: %w", err)
+		}
+		slog.Info("single run finished")
+		return nil
+	}
+
 	// A failed cycle retries with exponential backoff from RetryInterval up
 	// to CheckInterval. Every wait is jittered so that renewals happen at
 	// randomized times.
-	notifier := notify.New(cfg)
 	failures := 0
 	runCheck := func() time.Duration {
 		err := processCertificates(ctx, acmeClient, kvClient, cfg)
@@ -127,13 +167,7 @@ func run() error {
 		select {
 		case <-ctx.Done():
 			slog.Info("shutting down")
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer shutdownCancel()
-			var errs []error
-			for _, srv := range servers {
-				errs = append(errs, srv.Shutdown(shutdownCtx))
-			}
-			return errors.Join(errs...)
+			return shutdown()
 		case err := <-serverErr:
 			return fmt.Errorf("http server: %w", err)
 		case <-timer.C:

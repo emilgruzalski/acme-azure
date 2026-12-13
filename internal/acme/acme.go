@@ -1,4 +1,5 @@
-// Package acme wraps the lego ACME client and serves HTTP-01 challenges.
+// Package acme wraps the lego ACME client: HTTP-01 challenges served by this
+// process, or DNS-01 records written to Azure DNS or a webhook.
 package acme
 
 import (
@@ -9,10 +10,17 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-acme/lego/v4/certificate"
+	"github.com/go-acme/lego/v4/challenge"
+	"github.com/go-acme/lego/v4/challenge/dns01"
 	"github.com/go-acme/lego/v4/lego"
+	"github.com/go-acme/lego/v4/providers/dns/azuredns"
+	"github.com/go-acme/lego/v4/providers/dns/httpreq"
 	"github.com/go-acme/lego/v4/registration"
+
+	"github.com/emilgruzalski/acme-az-aca/internal/config"
 )
 
 type acmeUser struct {
@@ -67,35 +75,48 @@ func (p *ChallengeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // not at startup, and again on the next cycle if it fails.
 type KeyFunc func(ctx context.Context) (crypto.PrivateKey, error)
 
-// Options selects the CA and the account.
+// Options selects the CA, the account and how domain control is proven.
 type Options struct {
 	Email      string
 	CAURL      string
 	AccountKey KeyFunc
+
+	Challenge   string // config.ChallengeHTTP01 or config.ChallengeDNS01
+	DNSProvider string // config.DNSProviderAzure or config.DNSProviderHTTPReq
+	// DNSResolvers, when set, replace the system resolvers for the
+	// propagation check; DNSPropagationWait > 0 skips the check and waits.
+	DNSResolvers       []string
+	DNSPropagationWait time.Duration
 }
 
 // Client issues certificates from an ACME CA. Nothing is contacted until the
-// first cycle needs it: the account key, the CA's directory and the account
-// registration are all set up on first use, and whatever failed is tried
-// again on the next cycle. A Key Vault or CA outage while the container
-// starts therefore fails one cycle instead of crash-looping the process.
+// first cycle needs it: the account key, the CA's directory, the DNS provider
+// and the account registration are all set up on first use, and whatever
+// failed is tried again on the next cycle. A Key Vault, CA or Azure outage
+// while the container starts therefore fails one cycle instead of
+// crash-looping the process.
 type Client struct {
 	opts      Options
-	challenge *ChallengeProvider
+	challenge *ChallengeProvider // nil with DNS-01
 
 	user *acmeUser    // set once the account key is loaded
 	lego *lego.Client // set once the CA's directory is fetched
 }
 
-// New returns a client and the HTTP-01 challenge handler, which the caller
-// must serve on the port the ingress routes /.well-known/acme-challenge/ to.
-// It makes no network calls.
+// New returns a client and, for HTTP-01, the challenge handler, which the
+// caller must serve on the port the ingress routes
+// /.well-known/acme-challenge/ to; for DNS-01 the handler is nil. It makes no
+// network calls.
 func New(opts Options) (*Client, *ChallengeProvider) {
-	challenge := &ChallengeProvider{tokens: make(map[string]string)}
+	var challenge *ChallengeProvider
+	if opts.Challenge != config.ChallengeDNS01 {
+		challenge = &ChallengeProvider{tokens: make(map[string]string)}
+	}
 	return &Client{opts: opts, challenge: challenge}, challenge
 }
 
-// connect loads the account key and fetches the CA's directory, once each.
+// connect loads the account key, fetches the CA's directory and sets up the
+// challenge provider, once each.
 func (c *Client) connect(ctx context.Context) error {
 	if c.user == nil {
 		key, err := c.opts.AccountKey(ctx)
@@ -114,11 +135,50 @@ func (c *Client) connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("acme client: %w", err)
 	}
-	if err := client.Challenge.SetHTTP01Provider(c.challenge); err != nil {
-		return fmt.Errorf("acme http-01 provider: %w", err)
+
+	if c.challenge != nil {
+		if err := client.Challenge.SetHTTP01Provider(c.challenge); err != nil {
+			return fmt.Errorf("acme http-01 provider: %w", err)
+		}
+	} else {
+		provider, err := newDNSProvider(c.opts.DNSProvider)
+		if err != nil {
+			return err
+		}
+		dnsOpts := []dns01.ChallengeOption{
+			dns01.CondOption(len(c.opts.DNSResolvers) > 0,
+				dns01.AddRecursiveNameservers(dns01.ParseNameservers(c.opts.DNSResolvers))),
+			dns01.CondOption(c.opts.DNSPropagationWait > 0,
+				dns01.PropagationWait(c.opts.DNSPropagationWait, true)),
+		}
+		if err := client.Challenge.SetDNS01Provider(provider, dnsOpts...); err != nil {
+			return fmt.Errorf("acme dns-01 provider: %w", err)
+		}
 	}
 	c.lego = client
 	return nil
+}
+
+// newDNSProvider builds the lego DNS provider from its environment
+// variables. The Azure provider looks the DNS zones up in Azure Resource
+// Graph right here, which is why this runs in a cycle and not at startup.
+func newDNSProvider(name string) (challenge.Provider, error) {
+	switch name {
+	case config.DNSProviderAzure:
+		p, err := azuredns.NewDNSProvider()
+		if err != nil {
+			return nil, fmt.Errorf("azure dns provider: %w", err)
+		}
+		return p, nil
+	case config.DNSProviderHTTPReq:
+		p, err := httpreq.NewDNSProvider()
+		if err != nil {
+			return nil, fmt.Errorf("httpreq dns provider: %w", err)
+		}
+		return p, nil
+	default:
+		return nil, fmt.Errorf("unknown DNS provider %q", name)
+	}
 }
 
 // register makes sure the ACME account exists. Registration is idempotent
