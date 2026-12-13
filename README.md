@@ -52,7 +52,11 @@ az containerapp create \
 ```
 
 > [!IMPORTANT]
-> Set up the ingress rule routing `/.well-known/acme-challenge/*` to this container **before** the first certificate run. Without it the HTTP-01 challenge times out and you burn Let's Encrypt rate limits (5 failed validations per domain per hour, 5 duplicate certificates per week). Try it against the [staging CA](#test-against-the-lets-encrypt-staging-ca) first.
+> With HTTP-01, `/.well-known/acme-challenge/*` must reach this container **before** the first certificate run, while every other path keeps going to your app. Container Apps has no per-app path rules: this takes an [HTTP route configuration](https://learn.microsoft.com/azure/container-apps/rule-based-routing) on the environment, with the custom domains bound to the route configuration instead of to the app. [`examples/bicep/app-http01`](examples/bicep/app-http01/main.bicep) sets it up. Without it the challenge times out and you burn Let's Encrypt rate limits (5 failed validations per domain per hour, 5 duplicate certificates per week). Try it against the [staging CA](#test-against-the-lets-encrypt-staging-ca) first.
+>
+> With DNS-01 none of this applies — see the [wildcard job recipe](#wildcard-certificate-as-a-scheduled-job-dns-01).
+
+Ready-made Bicep templates for both setups, including the identity and role assignments, are in [`examples/`](examples/README.md).
 
 ### Bind the certificate in Container Apps
 
@@ -160,7 +164,7 @@ az containerapp job create \
   --name acme-az-aca \
   --resource-group mygroup \
   --environment myenv \
-  --image ghcr.io/emilgruzalski/acme-az-aca:2 \
+  --image ghcr.io/emilgruzalski/acme-az-aca:2.0 \
   --trigger-type Schedule \
   --cron-expression "17 3 * * *" \
   --replica-timeout 900 \
@@ -176,7 +180,7 @@ az containerapp job create \
     AZURE_CLIENT_ID="<identity-client-id>"
 ```
 
-`AZURE_CLIENT_ID` tells `DefaultAzureCredential` which user-assigned identity to use. The cron expression is in UTC; pick an odd minute so that not every deployment hits Let's Encrypt on the hour. A failed run exits with code 1, so it shows up as a failed execution in the job's history, and is retried at the next schedule. Bind the certificate to the environment once, as in [Bind the certificate](#bind-the-certificate-in-container-apps).
+`AZURE_CLIENT_ID` tells `DefaultAzureCredential` which user-assigned identity to use. The cron expression is in UTC; pick an odd minute so that not every deployment hits Let's Encrypt on the hour. A failed run exits with code 1, so it shows up as a failed execution in the job's history, and is retried at the next schedule. Bind the certificate to the environment once, as in [Bind the certificate](#bind-the-certificate-in-container-apps). The same setup as a Bicep template, with the identity and role assignments: [`examples/bicep/job-dns01`](examples/bicep/job-dns01/main.bicep).
 
 ### Get an email when a cycle fails
 
@@ -189,6 +193,24 @@ SMTP_PASSWORD=your-app-password   # App Password, not your account password
 ```
 
 Notifications go to `SMTP_TO` (default: `EMAIL`) from `SMTP_FROM` (default: `EMAIL`). One message goes out when renewal starts failing, another if the error changes, and one when it recovers — a cycle that keeps failing the same way is not mailed on every retry. With `RUN_ONCE` each run starts afresh, so every failed run sends one message. Port `465` uses implicit TLS; any other port upgrades with STARTTLS when the server offers it. The app refuses to start when notifications are on but the SMTP settings are incomplete. Store `SMTP_PASSWORD` as a Container Apps secret, not a plain environment variable.
+
+### Get alerted independently of this tool
+
+The app can only report its own failures while it is running. For an alarm that also covers "the container was deleted" or "the job never ran", subscribe to the Key Vault's own [Event Grid events](https://learn.microsoft.com/azure/event-grid/event-schema-key-vault):
+
+```bash
+az eventgrid event-subscription create \
+  --name acme-cert-events \
+  --source-resource-id "$(az keyvault show --name <keyvault-name> --query id --output tsv)" \
+  --included-event-types Microsoft.KeyVault.CertificateExpired Microsoft.KeyVault.CertificateNewVersionCreated \
+  --endpoint <webhook-url>
+```
+
+- `CertificateNewVersionCreated` fires on every import — the positive signal that a renewal happened.
+- `CertificateExpired` is the last-resort alarm: renewal has been failing for the whole renewal window.
+- Don't alert on `CertificateNearExpiry`. Key Vault raises it 30 days before expiry, which is exactly when renewal of a 90-day certificate begins, so it fires on every healthy cycle.
+
+As a scheduled job, a failed run is also a failed execution: `az containerapp job execution list --name acme-az-aca --resource-group mygroup`.
 
 ### Run locally
 
