@@ -93,7 +93,7 @@ Release images are published to `ghcr.io/emilgruzalski/acme-az-aca` on every ver
 | `ACME_ACCOUNT_SECRET_NAME` | `acme-account-key` | Key Vault secret holding the ACME account key; set empty to disable persistence |
 | `CHECK_INTERVAL` | `24h` | Renewal check interval (Go duration format), randomized by ±10% |
 | `RETRY_INTERVAL` | `1h` | First retry delay after a failed cycle, doubled after every further failure up to `CHECK_INTERVAL`, randomized by ±10% |
-| `RENEW_BEFORE_DAYS` | a third of the lifetime | Days before expiry to trigger renewal. Left unset, it follows the certificate: 30 days for a 90-day certificate, 15 for a 45-day one, 2 for a 6-day one |
+| `RENEW_BEFORE_DAYS` | a third of the lifetime | Days before expiry to trigger renewal. Left unset, it follows the certificate (30 days for a 90-day certificate, 15 for a 45-day one, 2 for a 6-day one) and waits for the CA's ARI window; set, it renews on that day regardless of the window |
 | `ARI_ENABLED` | `true` | Ask the CA for its suggested renewal window ([ACME Renewal Information](https://www.rfc-editor.org/rfc/rfc9773.html)) and renew when it falls due, even if expiry is far off |
 | `KEY_TYPE` | `rsa2048` | Certificate key: `rsa2048`, `rsa3072`, `rsa4096`, `ec256` or `ec384`. Container Apps [does not accept P-384](https://learn.microsoft.com/azure/container-apps/key-vault-certificates-manage#exceptions), so use `ec384` only for other consumers of the Key Vault certificate |
 | `ACME_PROFILE` | — | [ACME profile](https://letsencrypt.org/docs/profiles/) to request, e.g. `tlsserver` or `shortlived` at Let's Encrypt; unset leaves the choice to the CA |
@@ -164,7 +164,7 @@ az containerapp job create \
   --trigger-type Schedule \
   --cron-expression "17 3 * * *" \
   --replica-timeout 900 \
-  --replica-retry-limit 1 \
+  --replica-retry-limit 0 \
   --mi-user-assigned <identity-resource-id> \
   --env-vars \
     DOMAINS="*.example.com,example.com" \
@@ -176,7 +176,7 @@ az containerapp job create \
     AZURE_CLIENT_ID="<identity-client-id>"
 ```
 
-`AZURE_CLIENT_ID` tells `DefaultAzureCredential` which user-assigned identity to use. The cron expression is in UTC; pick an odd minute so that not every deployment hits Let's Encrypt on the hour. A failed run exits with code 1, so it shows up as a failed execution in the job's history, and is retried at the next schedule. Bind the certificate to the environment once, as in [Bind the certificate](#bind-the-certificate-in-container-apps).
+`AZURE_CLIENT_ID` tells `DefaultAzureCredential` which user-assigned identity to use. The cron expression is in UTC; pick an odd minute so that not every deployment hits Let's Encrypt on the hour. A failed run exits with code 1, so it shows up as a failed execution in the job's history, and is tried again at the next schedule — `--replica-retry-limit 0` keeps Container Apps from re-running it straight away, which would only double the failed validations counted against Let's Encrypt's limits. A single run keeps no state between executions, so with notifications on, every failed run sends one email. Bind the certificate to the environment once, as in [Bind the certificate](#bind-the-certificate-in-container-apps).
 
 ### Get an email when a cycle fails
 
@@ -188,7 +188,7 @@ SMTP_USERNAME=your-email@gmail.com
 SMTP_PASSWORD=your-app-password   # App Password, not your account password
 ```
 
-Notifications go to `SMTP_TO` (default: `EMAIL`) from `SMTP_FROM` (default: `EMAIL`). One message goes out when renewal starts failing, another if the error changes, and one when it recovers — a cycle that keeps failing the same way is not mailed on every retry. With `RUN_ONCE` each run starts afresh, so every failed run sends one message. Port `465` uses implicit TLS; any other port upgrades with STARTTLS when the server offers it. The app refuses to start when notifications are on but the SMTP settings are incomplete. Store `SMTP_PASSWORD` as a Container Apps secret, not a plain environment variable.
+Notifications go to `SMTP_TO` (default: `EMAIL`) from `SMTP_FROM` (default: `EMAIL`). One message goes out when renewal starts failing, a reminder at most once a day while it keeps failing, and one when it recovers — retries in between send nothing. Port `465` uses implicit TLS; any other port upgrades with STARTTLS when the server offers it. The app refuses to start when notifications are on but the SMTP settings are incomplete. Store `SMTP_PASSWORD` as a Container Apps secret, not a plain environment variable. With `RUN_ONCE` each run starts afresh, so every failed run sends one message.
 
 ### Run locally
 
@@ -235,14 +235,16 @@ Runs as a long-lived sidecar alongside your app containers. An ingress rule rout
 On each cycle (default: 24h):
 
 1. Check the certificate in Key Vault — renew when it is missing, came from another ACME directory, its names differ from `DOMAINS` (one added or removed), it is in the last third of its lifetime (or within `RENEW_BEFORE_DAYS`), or the CA's renewal information says it is time; otherwise skip and sleep. The log line `certificate renewal needed` says which. A transient Key Vault error aborts the cycle instead of triggering a needless reissue.
-2. Request a new certificate from Let's Encrypt, marked as replacing the current one, which Let's Encrypt exempts from its rate limits.
+2. Request a new certificate from Let's Encrypt, marked as replacing the current one.
 3. Prove control of each domain. With HTTP-01, Let's Encrypt calls `http://<domain>/.well-known/acme-challenge/<token>` — the ingress routes it here, and the container responds with the token. With DNS-01, a TXT record `_acme-challenge.<domain>` is created in Azure DNS, checked for propagation, and deleted once validated.
 4. Convert PEM → PFX in memory (no OpenSSL, handles RSA and ECDSA).
 5. Import the PFX into Key Vault, tagged `acme-ca=<directory URL>`. Container Apps picks it up for custom domain bindings within 12 hours.
 
-If any step fails, an error notification goes out (when SMTP is configured) and the cycle retries after `RETRY_INTERVAL` (default: 1h), then 2h, 4h and so on up to the check interval, so a broken ingress or DNS record costs a few failed validations a day rather than one an hour. The ACME account is registered on the first cycle, not at startup, so a CA outage when the container starts is retried the same way instead of crash-looping. All waits are randomized by ±10% (a 24h interval lands anywhere between 21.6h and 26.4h), so instances started together, such as several apps rolled out by one pipeline, drift apart instead of contacting Let's Encrypt at the same moment every day. The outcome of the last cycle is exposed as JSON at `/status`.
+If any step fails, an error notification goes out (when SMTP is configured) and the cycle retries after `RETRY_INTERVAL` (default: 1h), then 2h, 4h and so on up to the check interval, so a broken ingress or DNS record costs a few failed validations a day rather than one an hour. Nothing is contacted at startup: the ACME account key is read from Key Vault, the CA's directory fetched, the DNS provider set up (the Azure one looks your zones up in Azure Resource Graph) and the account registered by the first cycle that needs them, so a Key Vault, CA or Azure outage when the container starts is retried the same way instead of crash-looping. All waits are randomized by ±10% (a 24h interval lands anywhere between 21.6h and 26.4h), so instances started together, such as several apps rolled out by one pipeline, drift apart instead of contacting Let's Encrypt at the same moment every day. The outcome of the last cycle is exposed as JSON at `/status`.
 
-**Renewal timing.** Let's Encrypt is shortening certificate lifetimes from 90 to 45 days, and offers 6-day certificates, so the renewal window follows the certificate instead of a fixed number of days. On top of that, every cycle asks the CA for its [renewal information](https://www.rfc-editor.org/rfc/rfc9773.html) (ARI): a window in which it would like the certificate renewed, which it moves forward when it has to revoke certificates early. The certificate is renewed once its slot in that window is due before the next check; the slot is derived from the certificate's serial number, so it stays put between cycles while different certificates spread across the window. ARI is advisory: if the CA does not offer it or the request fails, the expiry-based rule decides alone. As a scheduled job, keep `CHECK_INTERVAL` equal to the schedule so "before the next check" means what it says.
+**Renewal timing.** Let's Encrypt is shortening certificate lifetimes from 90 to 45 days, and offers 6-day certificates, so the renewal window follows the certificate instead of a fixed number of days. On top of that, every cycle asks the CA for its [renewal information](https://www.rfc-editor.org/rfc/rfc9773.html) (ARI): a window in which it would like the certificate renewed, which it moves forward when it has to revoke certificates early. The certificate is renewed once its slot in that window is due before the next check; the slot is derived from the certificate's serial number, so it stays put between cycles while different certificates spread across the window. The CA's window leads and the expiry rule is the fallback: its default (the last third of the lifetime) waits for the window to open, unless the window would open with less than half of that period left, and it decides alone when the CA does not offer ARI or the request fails. An explicit `RENEW_BEFORE_DAYS` does not wait.
+
+The renewal order names the certificate it replaces. Let's Encrypt [exempts such a renewal from its rate limits](https://letsencrypt.org/docs/rate-limits/) when it is made inside the suggested window, by the ACME account that holds the certificate, for at least one of the same names — so keep the account key persisted (`Key Vault Secrets Officer`) and leave `RENEW_BEFORE_DAYS` unset. A renewal outside the window, or a reissue because `DOMAINS` changed, counts against the limits like any other order. As a scheduled job, keep `CHECK_INTERVAL` equal to the schedule so "before the next check" means what it says.
 
 The ACME account key is persisted as a Key Vault secret (default name: `acme-account-key`), so restarts reuse the same Let's Encrypt account instead of registering a new one each time — Let's Encrypt rate-limits new registrations per IP.
 
@@ -255,7 +257,7 @@ Let's Encrypt couldn't reach port 80. Check that the `/.well-known/acme-challeng
 The identity lacks **DNS Zone Contributor** on the zone, or `AZURE_SUBSCRIPTION_ID` / `AZURE_RESOURCE_GROUP` point elsewhere. For a delegated subzone set `AZURE_ZONE_NAME`. A propagation timeout usually means the resolver the container uses sees a different (private) view of the zone: set `DNS_RESOLVERS` to public resolvers.
 
 **Key Vault access denied**
-The identity (managed or service principal) is missing the `Key Vault Certificates Officer` role assignment on the vault. If the vault is still on the legacy access policy model, the equivalent permissions are `get` and `import` on certificates. A warning about the ACME account key means the identity additionally lacks `Key Vault Secrets Officer` (`get`/`set` on secrets) — renewal still works, but each restart registers a new Let's Encrypt account.
+The identity (managed or service principal) is missing the `Key Vault Certificates Officer` role assignment on the vault. If the vault is still on the legacy access policy model, the equivalent permissions are `get` and `import` on certificates. A warning about the ACME account key means the identity additionally lacks `Key Vault Secrets Officer` (`get`/`set` on secrets) — renewal still works, but each restart registers a new Let's Encrypt account. Only a permission error (403) falls back like this; any other failure reading the key fails the cycle and is retried, so an outage never switches accounts behind your back.
 
 **Is it healthy right now?**
 `GET :8081/status` (from inside the environment, or with `docker run -p 8081:8081` locally) returns the outcome of the last renewal cycle as JSON (`healthy`, `last_check`, `last_success`, `last_error`, `consecutive_failures`), when the next one runs (`next_check`) and when the certificate in Key Vault expires (`certificate_expires`). `/healthz` is a pure liveness probe and always returns 200 while the process runs.

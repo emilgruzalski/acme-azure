@@ -24,10 +24,13 @@ import (
 	"github.com/emilgruzalski/acme-az-aca/internal/pfx"
 )
 
-func isNotFound(err error) bool {
+func hasStatus(err error, status int) bool {
 	var respErr *azcore.ResponseError
-	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound
+	return errors.As(err, &respErr) && respErr.StatusCode == status
 }
+
+func isNotFound(err error) bool  { return hasStatus(err, http.StatusNotFound) }
+func isForbidden(err error) bool { return hasStatus(err, http.StatusForbidden) }
 
 // TagCA is the certificate tag recording the ACME directory a certificate
 // was issued from, so switching ACME_CA_URL (staging → production) reissues
@@ -73,10 +76,18 @@ func Get(ctx context.Context, client *azcertificates.Client, certName string) (*
 }
 
 // RenewalReason says why a new certificate must be obtained, or "" when the
-// existing one is fine: it must exist, come from caURL, carry exactly the
-// configured domains (a removed domain counts too), and not be inside the
-// renewal window (see renewBefore).
+// existing one is fine: ReissueReason, then ExpiryReason.
 func RenewalReason(e *Existing, domains []string, caURL string, renewBeforeDays int, now time.Time) string {
+	if reason := ReissueReason(e, domains, caURL); reason != "" {
+		return reason
+	}
+	return ExpiryReason(e, renewBeforeDays, now)
+}
+
+// ReissueReason says why the existing certificate cannot be kept whatever
+// its age, or "": it must exist, come from caURL, carry exactly the
+// configured domains (a removed domain counts too) and have an expiry.
+func ReissueReason(e *Existing, domains []string, caURL string) string {
 	if e == nil {
 		return "no certificate in key vault yet"
 	}
@@ -91,7 +102,13 @@ func RenewalReason(e *Existing, domains []string, caURL string, renewBeforeDays 
 	if e.Expires == nil {
 		return "certificate has no expiry attribute"
 	}
-	window := renewBefore(e.Leaf, renewBeforeDays)
+	return ""
+}
+
+// ExpiryReason says whether a certificate that passed ReissueReason is
+// close enough to its expiry to renew (see RenewBefore), or "".
+func ExpiryReason(e *Existing, renewBeforeDays int, now time.Time) string {
+	window := RenewBefore(e.Leaf, renewBeforeDays)
 	if !now.Before(e.Expires.Add(-window)) {
 		return fmt.Sprintf("expires %s, within the renewal window of %s",
 			e.Expires.UTC().Format(time.RFC3339), window.Round(time.Hour))
@@ -102,11 +119,11 @@ func RenewalReason(e *Existing, domains []string, caURL string, renewBeforeDays 
 // defaultRenewBefore applies when the lifetime is unknown (no parseable leaf).
 const defaultRenewBefore = 30 * 24 * time.Hour
 
-// renewBefore is how long before expiry to renew. An explicit
+// RenewBefore is how long before expiry to renew. An explicit
 // RENEW_BEFORE_DAYS wins; otherwise it is a third of the certificate's
 // lifetime, which is what Let's Encrypt recommends and stays right as
 // lifetimes shrink: 30 days of a 90-day certificate, 15 of 45, 2 of 6.
-func renewBefore(leaf *x509.Certificate, renewBeforeDays int) time.Duration {
+func RenewBefore(leaf *x509.Certificate, renewBeforeDays int) time.Duration {
 	if renewBeforeDays > 0 {
 		return time.Duration(renewBeforeDays) * 24 * time.Hour
 	}
@@ -143,8 +160,9 @@ func domainDiff(sans, domains []string) (missing, extra []string) {
 // AccountKey returns the ACME account key persisted in Key Vault,
 // creating and storing one on first run so restarts reuse the same LE
 // account instead of registering a new one (LE limits new registrations).
-// Persistence failures fall back to an ephemeral key so missing secret
-// permissions never block certificate renewal.
+// Missing secret permissions (403 on read, any failure on write) fall back
+// to an ephemeral key, so they never block certificate renewal. Any other
+// read failure is returned: an outage must not silently switch accounts.
 func AccountKey(ctx context.Context, secrets *azsecrets.Client, secretName string) (crypto.PrivateKey, error) {
 	if secretName == "" {
 		slog.Info("acme account key persistence disabled, using ephemeral account")
@@ -165,9 +183,15 @@ func AccountKey(ctx context.Context, secrets *azsecrets.Client, secretName strin
 		return key, nil
 	case isNotFound(err):
 		// First run: generate below and persist.
-	default:
-		slog.Warn("reading acme account key failed, using ephemeral account", "secret", secretName, "error", err)
+	case isForbidden(err):
+		// The identity may not read secrets: renewal still works, with a
+		// new ACME account per process.
+		slog.Warn("no permission to read the acme account key, using ephemeral account", "secret", secretName, "error", err)
 		return rsa.GenerateKey(rand.Reader, 2048)
+	default:
+		// An outage or throttling: fail the cycle and try again, rather
+		// than silently switching to another ACME account.
+		return nil, fmt.Errorf("reading acme account key from secret %q: %w", secretName, err)
 	}
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
