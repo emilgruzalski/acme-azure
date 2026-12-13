@@ -6,13 +6,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- Community health files: [CONTRIBUTING.md](CONTRIBUTING.md) (development setup, coding guidelines, pull request and release process), [SECURITY.md](SECURITY.md) (private vulnerability reporting and supported versions), [SUPPORT.md](SUPPORT.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (Contributor Covenant 2.1), issue forms for bug reports and feature requests, and a pull request template.
+The project is maintained again: the "no longer maintained" notice is gone from the README.
 
 ### Changed
 
-- README restructured to the layout shared with [detect-project](https://github.com/emilgruzalski/detect-project): introduction with key features, Requirements, Quick start, Configuration (now with an Endpoints table), Recipes (staging CA, email notifications, running locally, building from source), How it works, Troubleshooting, Security, Support and License. The Development section moved to CONTRIBUTING.md; added Security scan, release and license badges.
+- **Breaking:** HTTP-01 challenges are served on port `8080` (`HTTP_ADDR`) instead of `80`, so the `nonroot` image no longer depends on the runtime allowing unprivileged processes to bind ports below 1024. Set the Container Apps ingress `--target-port 8080`; the public port stays 80.
+- **Breaking:** `/healthz` and `/status` moved to a separate admin listener on port `8081` (`ADMIN_ADDR`), which the ingress does not expose. `/status` reports raw error messages (vault names, CA responses), and until now anyone on the internet could read them. Point liveness probes at `8081`.
+- Failed cycles retry with exponential backoff: `RETRY_INTERVAL` (default 1h), then twice that after each further failure, up to `CHECK_INTERVAL`. A broken ingress rule or DNS record used to cost a failed Let's Encrypt validation, and a notification email, every hour.
+- Error emails are sent once per failure streak, again only if the error changes, and once more on recovery ("Certificate renewal recovered"). Messages carry `Date` and `Message-ID` headers and a `[acme-az-aca]` subject prefix.
+- The ACME account is registered on the first renewal cycle instead of at startup. A Let's Encrypt outage while the container starts now fails one cycle, which is retried, instead of crash-looping the process.
+- The renewal check compares the certificate's names with `DOMAINS` exactly: removing a domain now reissues too (before, only a missing one did), and a wildcard such as `*.example.com` in `DOMAINS` is matched as written. The log line `certificate renewal needed` says why.
+- `EMAIL` is optional. Let's Encrypt stopped sending expiry emails in 2025; it remains the default sender and recipient of notifications.
+- `DOMAINS` is trimmed, lowercased and de-duplicated, so `a.example.com, b.example.com` (with a space) works.
+- With `NOTIFY_EMAIL_ENABLED=true`, incomplete SMTP settings now stop the app at startup instead of failing each notification.
+- README restructured: introduction with key features, Requirements, Quick start, Configuration (now with an Endpoints table), Recipes (staging CA, email notifications, running locally, building from source), How it works, Troubleshooting, Security, Support and License. The Development section moved to CONTRIBUTING.md; added Security scan, release and license badges.
+
+### Added
+
+- Certificates are imported with an `acme-ca` tag holding the ACME directory URL. When `ACME_CA_URL` changes, typically from the staging to the production CA, the next cycle reissues instead of keeping the still-valid staging certificate. Certificates imported by earlier versions have no tag and are judged as before.
+- `AZURE_KEYVAULT_URL`, the full vault URL, for Key Vaults outside the public cloud (Azure China, Azure Government). `AZURE_KEYVAULT_NAME` still works and assumes `vault.azure.net`.
+- SMTP over implicit TLS when `SMTP_PORT` is `465`.
+- e2e: a removed domain triggers a reissue; the certificate carries its CA tag; `/status` is not served on the challenge port.
+- Community health files: [CONTRIBUTING.md](CONTRIBUTING.md) (development setup, coding guidelines, pull request and release process), [SECURITY.md](SECURITY.md) (private vulnerability reporting and supported versions), [SUPPORT.md](SUPPORT.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (Contributor Covenant 2.1), issue forms for bug reports and feature requests, and a pull request template.
 
 ### Fixed
 

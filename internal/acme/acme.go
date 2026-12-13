@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/go-acme/lego/v4/certificate"
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/registration"
 )
@@ -61,11 +62,19 @@ func (p *ChallengeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(keyAuth))
 }
 
-// NewClient registers accountKey with the ACME CA at caURL and wires the
-// HTTP-01 challenge provider, which the caller must serve on port 80. ACME
-// account registration is idempotent per key, so re-registering with a
-// persisted key resolves to the existing account.
-func NewClient(email, caURL string, accountKey crypto.PrivateKey) (*lego.Client, *ChallengeProvider, error) {
+// Client issues certificates from an ACME CA. The account is registered on
+// first use rather than at startup, so a CA outage when the container starts
+// fails one cycle (and is retried) instead of crash-looping the process.
+type Client struct {
+	lego  *lego.Client
+	user  *acmeUser
+	caURL string
+}
+
+// NewClient wires the HTTP-01 challenge provider, which the caller must
+// serve on the port the ingress routes /.well-known/acme-challenge/ to. It
+// makes no network calls beyond fetching the CA's directory.
+func NewClient(email, caURL string, accountKey crypto.PrivateKey) (*Client, *ChallengeProvider, error) {
 	user := &acmeUser{Email: email, key: accountKey}
 	legoCfg := lego.NewConfig(user)
 	legoCfg.CADirURL = caURL
@@ -79,13 +88,33 @@ func NewClient(email, caURL string, accountKey crypto.PrivateKey) (*lego.Client,
 	if err := client.Challenge.SetHTTP01Provider(challenge); err != nil {
 		return nil, nil, fmt.Errorf("acme http-01 provider: %w", err)
 	}
+	return &Client{lego: client, user: user, caURL: caURL}, challenge, nil
+}
 
-	reg, err := client.Registration.Register(registration.RegisterOptions{TermsOfServiceAgreed: true})
-	if err != nil {
-		return nil, nil, fmt.Errorf("acme registration: %w", err)
+// register makes sure the ACME account exists. Registration is idempotent
+// per key, so re-registering a persisted key resolves to the existing account.
+func (c *Client) register() error {
+	if c.user.Registration != nil {
+		return nil
 	}
-	user.Registration = reg
-	slog.Info("acme account registered", "email", email, "ca", caURL)
+	reg, err := c.lego.Registration.Register(registration.RegisterOptions{TermsOfServiceAgreed: true})
+	if err != nil {
+		return fmt.Errorf("acme registration: %w", err)
+	}
+	c.user.Registration = reg
+	slog.Info("acme account registered", "email", c.user.Email, "ca", c.caURL)
+	return nil
+}
 
-	return client, challenge, nil
+// Obtain issues a certificate covering domains and returns the PEM bundle
+// (leaf first) and the PEM private key.
+func (c *Client) Obtain(domains []string) (certPEM, keyPEM []byte, err error) {
+	if err := c.register(); err != nil {
+		return nil, nil, err
+	}
+	res, err := c.lego.Certificate.Obtain(certificate.ObtainRequest{Domains: domains, Bundle: true})
+	if err != nil {
+		return nil, nil, fmt.Errorf("obtaining certificate: %w", err)
+	}
+	return res.Certificate, res.PrivateKey, nil
 }

@@ -17,7 +17,8 @@ FROM gcr.io/distroless/static:nonroot@sha256:d62067879de890a1def9da0e7766b7d2081
 
 COPY --from=builder /acme-az-aca /acme-az-aca
 
-EXPOSE 80
+# 8080: HTTP-01 challenges (the ingress target port); 8081: /healthz, /status.
+EXPOSE 8080 8081
 
 USER nonroot:nonroot
 

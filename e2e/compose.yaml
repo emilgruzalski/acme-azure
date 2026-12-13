@@ -1,6 +1,6 @@
 # End-to-end test environment, driven by run.sh. The app image is built from
 # the repo Dockerfile and runs unchanged; only its endpoints are redirected:
-#   - ACME CA        -> Pebble, validating HTTP-01 on the app's port 80
+#   - ACME CA        -> Pebble, validating HTTP-01 on the app's port 8080
 #   - DNS            -> challtestsrv, resolving every name to the app
 #   - Key Vault + MI -> mockkv, aliased as testkv.vault.azure.net
 name: acme-e2e
@@ -59,7 +59,8 @@ services:
       - ./pebble.minica.pem:/pebble.minica.pem:ro
       - shared:/shared:ro
     ports:
-      - 127.0.0.1:${E2E_APP_PORT:-18080}:80
+      - 127.0.0.1:${E2E_APP_PORT:-18080}:8080
+      - 127.0.0.1:${E2E_ADMIN_PORT:-18082}:8081
     networks:
       e2e: { ipv4_address: 10.30.0.10 }
 

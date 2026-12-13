@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -28,63 +29,96 @@ func isNotFound(err error) bool {
 	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound
 }
 
-// NeedsRenewal reports whether a new certificate must be obtained:
-// none exists yet, the existing one doesn't cover all configured domains, or
-// it expires within the renewal window. A missing certificate (404) is the
-// normal first-run path; any other Key Vault error aborts the cycle so a
-// transient outage doesn't trigger a needless reissue against LE rate limits.
-func NeedsRenewal(ctx context.Context, client *azcertificates.Client, certName string, domains []string, renewBeforeDays int) (bool, error) {
+// TagCA is the certificate tag recording the ACME directory a certificate
+// was issued from, so switching ACME_CA_URL (staging → production) reissues
+// instead of keeping a still-valid certificate from the old CA.
+const TagCA = "acme-ca"
+
+// Existing is what the renewal decision needs to know about the certificate
+// currently in Key Vault.
+type Existing struct {
+	Leaf    *x509.Certificate // nil when Key Vault returned no parseable CER
+	Expires *time.Time
+	CA      string // TagCA value; "" for certificates imported before 2.0.0
+}
+
+// Get returns the current certificate, or nil when there is none yet (404,
+// the normal first-run path). Any other Key Vault error is returned, so a
+// transient outage aborts the cycle instead of triggering a needless reissue
+// against Let's Encrypt rate limits.
+func Get(ctx context.Context, client *azcertificates.Client, certName string) (*Existing, error) {
 	cert, err := client.GetCertificate(ctx, certName, "", nil)
 	if err != nil {
 		if isNotFound(err) {
-			slog.Info("certificate not found in key vault, initial issuance needed", "cert", certName)
-			return true, nil
+			return nil, nil
 		}
-		return false, fmt.Errorf("getting certificate: %w", err)
+		return nil, fmt.Errorf("getting certificate: %w", err)
 	}
-
-	if missing := domainsMissingFromCert(cert.CER, domains); len(missing) > 0 {
-		slog.Info("certificate does not cover all configured domains, renewal needed", "missing", missing)
-		return true, nil
+	e := &Existing{}
+	if len(cert.CER) > 0 {
+		leaf, err := x509.ParseCertificate(cert.CER)
+		if err != nil {
+			slog.Warn("parsing key vault certificate failed, skipping domain check", "cert", certName, "error", err)
+		} else {
+			e.Leaf = leaf
+		}
 	}
-
-	if cert.Attributes == nil || cert.Attributes.Expires == nil {
-		slog.Warn("certificate has no expiration attribute, renewing", "cert", certName)
-		return true, nil
+	if cert.Attributes != nil {
+		e.Expires = cert.Attributes.Expires
 	}
-
-	expiresOn := *cert.Attributes.Expires
-	renewalDate := expiresOn.AddDate(0, 0, -renewBeforeDays)
-
-	needsRenewal := time.Now().After(renewalDate)
-	if needsRenewal {
-		slog.Info("Certificate renewal needed", "expires", expiresOn, "threshold_days", renewBeforeDays)
-	} else {
-		slog.Info("Certificate valid", "expires", expiresOn, "threshold_days", renewBeforeDays)
+	if ca := cert.Tags[TagCA]; ca != nil {
+		e.CA = *ca
 	}
-
-	return needsRenewal, nil
+	return e, nil
 }
 
-// domainsMissingFromCert returns the configured domains the certificate does
-// not cover. An empty or unparseable DER is treated as "can't tell" so the
-// decision falls through to the expiry check.
-func domainsMissingFromCert(der []byte, domains []string) []string {
-	if len(der) == 0 {
-		return nil
+// RenewalReason says why a new certificate must be obtained, or "" when the
+// existing one is fine: it must exist, come from caURL, carry exactly the
+// configured domains (a removed domain counts too), and not expire within
+// renewBeforeDays.
+func RenewalReason(e *Existing, domains []string, caURL string, renewBeforeDays int, now time.Time) string {
+	if e == nil {
+		return "no certificate in key vault yet"
 	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		slog.Warn("parsing key vault certificate failed, skipping domain coverage check", "error", err)
-		return nil
+	if e.CA != "" && e.CA != caURL {
+		return fmt.Sprintf("issued by %s, ACME_CA_URL is now %s", e.CA, caURL)
 	}
-	var missing []string
-	for _, domain := range domains {
-		if cert.VerifyHostname(domain) != nil {
-			missing = append(missing, domain)
+	if e.Leaf != nil {
+		if missing, extra := domainDiff(e.Leaf.DNSNames, domains); len(missing)+len(extra) > 0 {
+			return fmt.Sprintf("domains changed: missing %v, no longer configured %v", missing, extra)
 		}
 	}
-	return missing
+	if e.Expires == nil {
+		return "certificate has no expiry attribute"
+	}
+	if renewAt := e.Expires.AddDate(0, 0, -renewBeforeDays); !now.Before(renewAt) {
+		return fmt.Sprintf("expires %s, within %d days", e.Expires.UTC().Format(time.RFC3339), renewBeforeDays)
+	}
+	return ""
+}
+
+// domainDiff compares the certificate's SANs with the configured domains,
+// case-insensitively and as exact names: a wildcard SAN only matches the
+// same wildcard in DOMAINS.
+func domainDiff(sans, domains []string) (missing, extra []string) {
+	have := map[string]bool{}
+	for _, s := range sans {
+		have[strings.ToLower(s)] = true
+	}
+	want := map[string]bool{}
+	for _, d := range domains {
+		d = strings.ToLower(d)
+		want[d] = true
+		if !have[d] {
+			missing = append(missing, d)
+		}
+	}
+	for _, s := range sans {
+		if !want[strings.ToLower(s)] {
+			extra = append(extra, s)
+		}
+	}
+	return missing, extra
 }
 
 // AccountKey returns the ACME account key persisted in Key Vault,
@@ -152,11 +186,13 @@ func parseAccountKeyPEM(pemBytes []byte) (crypto.PrivateKey, error) {
 }
 
 // ImportCertificate imports a PFX into Key Vault as a new version of certName.
-func ImportCertificate(ctx context.Context, client *azcertificates.Client, certName string, pfxData []byte, password string) error {
+// It is tagged with the ACME directory it came from (TagCA).
+func ImportCertificate(ctx context.Context, client *azcertificates.Client, certName string, pfxData []byte, password, caURL string) error {
 	certString := base64.StdEncoding.EncodeToString(pfxData)
 	_, err := client.ImportCertificate(ctx, certName, azcertificates.ImportCertificateParameters{
 		Base64EncodedCertificate: &certString,
 		Password:                 &password,
+		Tags:                     map[string]*string{TagCA: &caURL},
 	}, nil)
 	if err != nil {
 		return fmt.Errorf("importing certificate: %w", err)

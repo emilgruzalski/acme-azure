@@ -7,7 +7,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-export E2E_KV_PORT=${E2E_KV_PORT:-18081} E2E_APP_PORT=${E2E_APP_PORT:-18080}
+export E2E_KV_PORT=${E2E_KV_PORT:-18081} E2E_APP_PORT=${E2E_APP_PORT:-18080} E2E_ADMIN_PORT=${E2E_ADMIN_PORT:-18082}
 compose() { docker compose "$@"; }
 
 cleanup() {
@@ -23,7 +23,7 @@ trap cleanup EXIT
 step() { printf '\n=== %s\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; failed=1; exit 1; }
 kv_state() { curl -fsS "http://127.0.0.1:$E2E_KV_PORT/e2e/state"; }
-app_status() { curl -fsS "http://127.0.0.1:$E2E_APP_PORT/status"; }
+app_status() { curl -fsS "http://127.0.0.1:$E2E_ADMIN_PORT/status"; }
 
 # Logs are read into a variable before matching: piping them into grep -q
 # under pipefail fails spuriously when grep exits early and docker gets SIGPIPE.
@@ -77,7 +77,11 @@ state=$(kv_state)
 expect "one import" '.imports == 1' "$state"
 expect "cert covers both domains" '.certificates["acme-cert"] | sort == ["dev.example.test","prd.example.test"]' "$state"
 expect "account key stored" '.secrets | index("acme-account-key") != null' "$state"
+expect "cert tagged with its CA" '.tags["acme-cert"]["acme-ca"] == "https://pebble:14000/dir"' "$state"
 expect "/status healthy" '.healthy == true and .last_success != null' "$(app_status)"
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$E2E_APP_PORT/status")
+[ "$code" = 404 ] || fail "/status reachable on the challenge port (HTTP $code)"
+echo "ok: /status not served on the challenge port"
 
 step "2. restart reuses the account key and skips a valid certificate"
 start_app
@@ -90,7 +94,7 @@ step "3. a domain missing from the certificate triggers a reissue"
 domains3=dev.example.test,prd.example.test,api.example.test
 start_app E2E_DOMAINS=$domains3
 wait_log 'certificate renewed|certificate cycle failed'
-assert_log 'does not cover all configured domains'
+assert_log 'domains changed: missing \[api.example.test\]'
 assert_log 'certificate renewed'
 state=$(kv_state)
 expect "second import" '.imports == 2' "$state"
@@ -103,7 +107,15 @@ wait_log 'certificate renewed|certificate cycle failed'
 assert_log 'certificate renewed'
 expect "third import" '.imports == 3' "$(kv_state)"
 
-step "5. a Key Vault outage aborts the cycle instead of reissuing"
+step "5. a domain removed from DOMAINS triggers a reissue"
+start_app E2E_DOMAINS=dev.example.test,prd.example.test E2E_RENEW_BEFORE_DAYS=30
+wait_log 'certificate renewed|certificate cycle failed'
+assert_log 'no longer configured \[api.example.test\]'
+state=$(kv_state)
+expect "fourth import" '.imports == 4' "$state"
+expect "cert no longer covers the removed domain" '.certificates["acme-cert"] | sort == ["dev.example.test","prd.example.test"]' "$state"
+
+step "6. a Key Vault outage aborts the cycle instead of reissuing"
 compose stop kv >/dev/null
 start_app E2E_DOMAINS=$domains3
 wait_log 'certificate cycle failed|certificate renewed|still valid' 180
@@ -114,7 +126,7 @@ fi
 echo "ok: no certificate requested"
 expect "/status unhealthy" '.healthy == false and (.last_error | length) > 0' "$(app_status)"
 
-step "6. SIGTERM shuts down cleanly"
+step "7. SIGTERM shuts down cleanly"
 compose stop app >/dev/null
 wait_log 'shutting down' 10
 code=$(docker inspect "$(compose ps -aq app)" --format '{{.State.ExitCode}}')
