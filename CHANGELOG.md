@@ -6,7 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The project is maintained again: the "no longer maintained" notice is gone from the README.
+## [2.0.0] - 2026-12-13
+
+The project is maintained again, under a new name: **acme-azure** (it was `acme-az-aca`). The "no longer maintained" notice is gone from the README.
+
+Upgrading from 1.x takes three changes: the image name, the ports, and (only if you filter on it) the mail subject.
+
+- **Image**: 2.0.0 and later are published as `ghcr.io/emilgruzalski/acme-azure`. The 1.x images stay where they were, at `ghcr.io/emilgruzalski/acme-az-aca`, and get no further updates; nothing moves on its own, so a deployment pinned to the old name keeps running 1.x. The signer identity for `cosign verify` changes with the repository: `https://github.com/emilgruzalski/acme-azure/.github/workflows/ci.yml@refs/tags/vX.Y.Z` (1.x images still verify against the old `acme-az-aca` identity).
+- **Repository**: `github.com/emilgruzalski/acme-azure`. GitHub redirects the old URL. The Go module path, the binary (`/acme-azure`) and the entry point (`cmd/acme-azure`) follow the new name; settings and Key Vault contents are unaffected.
+- **Ports**: see the first two entries under *Changed*.
 
 ### Changed
 
@@ -14,7 +22,7 @@ The project is maintained again: the "no longer maintained" notice is gone from 
 - **Breaking:** HTTP-01 challenges are served on port `8080` (`HTTP_ADDR`) instead of `80`, so the `nonroot` image no longer depends on the runtime allowing unprivileged processes to bind ports below 1024. Set the Container Apps ingress `--target-port 8080`; the public port stays 80.
 - **Breaking:** `/healthz` and `/status` moved to a separate admin listener on port `8081` (`ADMIN_ADDR`), which the ingress does not expose. `/status` reports raw error messages (vault names, CA responses), and until now anyone on the internet could read them. Point liveness probes at `8081`.
 - Failed cycles retry with exponential backoff: `RETRY_INTERVAL` (default 1h), then twice that after each further failure, up to `CHECK_INTERVAL`. A broken ingress rule or DNS record used to cost a failed Let's Encrypt validation, and a notification email, every hour.
-- Error emails are sent once when a failure streak starts, as a reminder at most once a day while it lasts, and once more on recovery ("Certificate renewal recovered"), instead of after every failed cycle. The streak is tracked by count and time rather than by comparing error texts, which differ between attempts (a failed validation quotes the challenge token). Messages carry `Date` and `Message-ID` headers and a `[acme-az-aca]` subject prefix.
+- Error emails are sent once when a failure streak starts, as a reminder at most once a day while it lasts, and once more on recovery ("Certificate renewal recovered"), instead of after every failed cycle. The streak is tracked by count and time rather than by comparing error texts, which differ between attempts (a failed validation quotes the challenge token). Messages carry `Date` and `Message-ID` headers and an `[acme-azure]` subject prefix.
 - Nothing is contacted at startup any more. The ACME account key is read from Key Vault, the CA's directory fetched, the DNS-01 provider set up (the Azure DNS one queries Azure Resource Graph for the zones) and the account registered by the first cycle that needs them, and whatever failed is tried again on the next cycle. A Key Vault, Azure or Let's Encrypt outage while the container starts now fails one cycle, which is retried, instead of crash-looping the process.
 - Reading the ACME account key falls back to an ephemeral account only when the identity lacks permission (403). Any other failure (an outage, throttling) fails the cycle and is retried; it used to switch silently to a new Let's Encrypt account for the life of the process.
 - The renewal check compares the certificate's names with `DOMAINS` exactly: removing a domain now reissues too (before, only a missing one did), and a wildcard such as `*.example.com` in `DOMAINS` is matched as written. The log line `certificate renewal needed` says why.

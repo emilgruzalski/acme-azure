@@ -1,15 +1,15 @@
-# acme-az-aca
+# acme-azure
 
-[![CI](https://github.com/emilgruzalski/acme-az-aca/actions/workflows/ci.yml/badge.svg)](https://github.com/emilgruzalski/acme-az-aca/actions/workflows/ci.yml)
-[![Security scan](https://github.com/emilgruzalski/acme-az-aca/actions/workflows/scan.yml/badge.svg)](https://github.com/emilgruzalski/acme-az-aca/actions/workflows/scan.yml)
-[![Release](https://img.shields.io/github/v/release/emilgruzalski/acme-az-aca)](https://github.com/emilgruzalski/acme-az-aca/releases/latest)
-[![License](https://img.shields.io/github/license/emilgruzalski/acme-az-aca)](LICENSE)
+[![CI](https://github.com/emilgruzalski/acme-azure/actions/workflows/ci.yml/badge.svg)](https://github.com/emilgruzalski/acme-azure/actions/workflows/ci.yml)
+[![Security scan](https://github.com/emilgruzalski/acme-azure/actions/workflows/scan.yml/badge.svg)](https://github.com/emilgruzalski/acme-azure/actions/workflows/scan.yml)
+[![Release](https://img.shields.io/github/v/release/emilgruzalski/acme-azure)](https://github.com/emilgruzalski/acme-azure/releases/latest)
+[![License](https://img.shields.io/github/license/emilgruzalski/acme-azure)](LICENSE)
 
 A small container that keeps **Let's Encrypt certificates for Azure Container Apps** issued and renewed: it proves control of your domains over DNS-01 or HTTP-01, converts the certificate to PFX in memory and imports it into **Azure Key Vault**, where your Container Apps custom domains pick it up. It runs in your environment next to your apps, as a scheduled job or as a container app of its own.
 
 Use it to serve your own domains on Container Apps with free, automatically renewed certificates — without a cron job, a VM or certificates copied around by hand.
 
-**When to use it instead of the [managed certificates](https://learn.microsoft.com/azure/container-apps/custom-domains-managed-certificates) built into Container Apps:** those are free and need nothing running, so prefer them when they fit. Reach for acme-az-aca when you need what they don't do — **wildcard certificates**, **internal (VNet-only) environments** that Let's Encrypt cannot reach over HTTP, or a certificate in **Key Vault** you can also bind to Application Gateway, Front Door or anything else. Those cases use DNS-01 against Azure DNS and run as a **scheduled Container Apps job**: no ingress, no open port, nothing running between renewals.
+**When to use it instead of the [managed certificates](https://learn.microsoft.com/azure/container-apps/custom-domains-managed-certificates) built into Container Apps:** those are free and need nothing running, so prefer them when they fit. Reach for acme-azure when you need what they don't do — **wildcard certificates**, **internal (VNet-only) environments** that Let's Encrypt cannot reach over HTTP, or a certificate in **Key Vault** you can also bind to Application Gateway, Front Door or anything else. Those cases use DNS-01 against Azure DNS and run as a **scheduled Container Apps job**: no ingress, no open port, nothing running between renewals.
 
 - **Hands-off renewal** — checks Key Vault every 24 hours and renews in the last third of the certificate's lifetime (30 days before expiry for a 90-day certificate), earlier when the CA asks for it through [ARI](https://www.rfc-editor.org/rfc/rfc9773.html), as soon as `DOMAINS` changes (added or removed) or when `ACME_CA_URL` points at another CA; failed cycles retry with exponential backoff from one hour, and the outcome of the last one is reported at `/status`.
 - **Key Vault native** — PEM → PFX conversion in memory (RSA and ECDSA, no OpenSSL), imported straight into Key Vault; the ACME account key is kept there too, so restarts reuse the same Let's Encrypt account.
@@ -37,8 +37,8 @@ For **DNS-01** (`CHALLENGE=dns-01`):
 Both setups start the same way: a user-assigned identity with the Key Vault roles. Creating it before the container means the first run already has access.
 
 ```bash
-az identity create --name id-acme-az-aca --resource-group mygroup
-principal=$(az identity show --name id-acme-az-aca --resource-group mygroup --query principalId -o tsv)
+az identity create --name id-acme-azure --resource-group mygroup
+principal=$(az identity show --name id-acme-azure --resource-group mygroup --query principalId -o tsv)
 vault=$(az keyvault show --name "<keyvault-name>" --query id -o tsv)
 for role in "Key Vault Certificates Officer" "Key Vault Secrets Officer"; do
   az role assignment create --assignee-object-id "$principal" --assignee-principal-type ServicePrincipal \
@@ -67,10 +67,10 @@ Container Apps has no per-app path rules, so sending only `/.well-known/acme-cha
 
    ```bash
    az containerapp create \
-     --name acme-az-aca \
+     --name acme-azure \
      --resource-group mygroup \
      --environment myenv \
-     --image ghcr.io/emilgruzalski/acme-az-aca:2.0 \
+     --image ghcr.io/emilgruzalski/acme-azure:2.0 \
      --target-port 8080 \
      --ingress internal \
      --allow-insecure \
@@ -98,7 +98,7 @@ Container Apps has no per-app path rules, so sending only `/.well-known/acme-cha
          - match:
              pathSeparatedPrefix: /.well-known/acme-challenge
        targets:
-         - containerApp: acme-az-aca
+         - containerApp: acme-azure
      - description: Everything else
        routes:
          - match:
@@ -139,7 +139,9 @@ With HTTP-01 the domains belong to the route configuration, so skip `hostname bi
 
 The `--akv-url` is the versionless secret URL of the certificate (Key Vault exposes every certificate as a secret of the same name), so each renewal is picked up without touching the binding. Container Apps applies a rotated certificate [within 12 hours](https://learn.microsoft.com/azure/container-apps/key-vault-certificates-manage#rotate-certificates), well inside the 30-day renewal window.
 
-Release images are published to `ghcr.io/emilgruzalski/acme-az-aca` on every version tag, as a multi-arch manifest for `linux/amd64` and `linux/arm64`, tagged `MAJOR.MINOR.PATCH`, `MAJOR.MINOR` and `latest`. Pin `MAJOR.MINOR`, as the examples here do: a new major version can change ports or settings.
+Release images are published to `ghcr.io/emilgruzalski/acme-azure` on every version tag, as a multi-arch manifest for `linux/amd64` and `linux/arm64`, tagged `MAJOR.MINOR.PATCH`, `MAJOR.MINOR` and `latest`. Pin `MAJOR.MINOR`, as the examples here do: a new major version can change ports or settings.
+
+Up to 1.3.2 the project and its image were called `acme-az-aca`. Those images stay at `ghcr.io/emilgruzalski/acme-az-aca` and are no longer updated (to verify one with cosign, use `acme-az-aca` in both the image name and the identity); 2.0.0 and later are published only under the new name.
 
 ## Configuration
 
@@ -224,10 +226,10 @@ A daily job checks the certificate and renews it when due; between runs nothing 
 
 ```bash
 az containerapp job create \
-  --name acme-az-aca \
+  --name acme-azure \
   --resource-group mygroup \
   --environment myenv \
-  --image ghcr.io/emilgruzalski/acme-az-aca:2.0 \
+  --image ghcr.io/emilgruzalski/acme-azure:2.0 \
   --trigger-type Schedule \
   --cron-expression "17 3 * * *" \
   --replica-timeout 900 \
@@ -273,7 +275,7 @@ az eventgrid event-subscription create \
 - `CertificateExpired` is the last-resort alarm: renewal has been failing for the whole renewal window.
 - Don't alert on `CertificateNearExpiry`. Key Vault raises it 30 days before expiry, which is exactly when renewal of a 90-day certificate begins, so it fires on every healthy cycle.
 
-As a scheduled job, a failed run is also a failed execution: `az containerapp job execution list --name acme-az-aca --resource-group mygroup`.
+As a scheduled job, a failed run is also a failed execution: `az containerapp job execution list --name acme-azure --resource-group mygroup`.
 
 ### Run locally
 
@@ -285,7 +287,7 @@ docker run -d \
   -e AZURE_CLIENT_ID="<client-id>" \
   -e AZURE_CLIENT_SECRET="<client-secret>" \
   -e AZURE_KEYVAULT_NAME="<keyvault-name>" \
-  ghcr.io/emilgruzalski/acme-az-aca:2.0
+  ghcr.io/emilgruzalski/acme-azure:2.0
 ```
 
 Port 80 must be publicly reachable for the ACME challenge — running locally without a tunnel won't get you a certificate, but is fine for testing startup and `http://localhost:8081/healthz`.
@@ -293,7 +295,7 @@ Port 80 must be publicly reachable for the ACME challenge — running locally wi
 ### Build the image from source
 
 ```bash
-docker build -t acme-az-aca .
+docker build -t acme-azure .
 ```
 
 ## How it works
@@ -305,7 +307,7 @@ Runs in the same environment as your apps: as a scheduled job with DNS-01, where
                   │                                                 │
                   │   UI app (dev.example.com)                      │
   Internet ─► LB ─┼─► UI app (prd.example.com)                      │
-                  │   acme-az-aca   :8080 challenges, :8081 status  │
+                  │   acme-azure   :8080 challenges, :8081 status  │
                   │        │                                        │
                   │        │ PFX import                             │
                   │        ▼                                        │
@@ -313,7 +315,7 @@ Runs in the same environment as your apps: as a scheduled job with DNS-01, where
                   └─────────────────────────────────────────────────┘
 
   Routing inside the environment:
-    /.well-known/acme-challenge/*   →   acme-az-aca
+    /.well-known/acme-challenge/*   →   acme-azure
     everything else                 →   UI apps
 ```
 
@@ -365,16 +367,16 @@ Still stuck? See [Support](#support).
 - Release images carry SBOM and provenance attestations and are signed with [cosign](https://github.com/sigstore/cosign) (keyless, GitHub OIDC):
 
 ```bash
-cosign verify ghcr.io/emilgruzalski/acme-az-aca:2.0 \
-  --certificate-identity-regexp '^https://github\.com/emilgruzalski/acme-az-aca/\.github/workflows/ci\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
+cosign verify ghcr.io/emilgruzalski/acme-azure:2.0 \
+  --certificate-identity-regexp '^https://github\.com/emilgruzalski/acme-azure/\.github/workflows/ci\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
 The identity pins the signer to the release job: `ci.yml` running on a `v*` version tag. A signature made by any other workflow or from a branch is rejected. To verify one specific release, pass its exact identity instead:
 
 ```bash
-cosign verify ghcr.io/emilgruzalski/acme-az-aca:1.2.6 \
-  --certificate-identity https://github.com/emilgruzalski/acme-az-aca/.github/workflows/ci.yml@refs/tags/v1.2.6 \
+cosign verify ghcr.io/emilgruzalski/acme-azure:2.0.0 \
+  --certificate-identity https://github.com/emilgruzalski/acme-azure/.github/workflows/ci.yml@refs/tags/v2.0.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
@@ -390,7 +392,7 @@ To report a vulnerability, follow [SECURITY.md](SECURITY.md) — please do not o
 
 ## Support
 
-- **Questions and bugs** — [GitHub Issues](https://github.com/emilgruzalski/acme-az-aca/issues); see [SUPPORT.md](SUPPORT.md) for what to include.
+- **Questions and bugs** — [GitHub Issues](https://github.com/emilgruzalski/acme-azure/issues); see [SUPPORT.md](SUPPORT.md) for what to include.
 - **Changes between versions** — [CHANGELOG.md](CHANGELOG.md).
 - **Contributing** — contributions are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) covers the development setup, the end-to-end test and the pull request process. This project follows a [Code of Conduct](CODE_OF_CONDUCT.md).
 

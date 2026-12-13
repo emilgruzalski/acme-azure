@@ -1,7 +1,7 @@
 # HTTP-01 with a long-running container and rule-based routing.
 #
 # Container Apps has no per-app path rules: sending only
-# /.well-known/acme-challenge/* to acme-az-aca, and everything else to your
+# /.well-known/acme-challenge/* to acme-azure, and everything else to your
 # app, takes an HTTP route configuration on the environment. The custom
 # domains are then bound to that route configuration, not to the app.
 #
@@ -34,7 +34,7 @@ data "azurerm_key_vault" "this" {
 }
 
 resource "azurerm_user_assigned_identity" "acme" {
-  name                = "id-acme-az-aca"
+  name                = "id-acme-azure"
   location            = data.azurerm_resource_group.this.location
   resource_group_name = data.azurerm_resource_group.this.name
 }
@@ -52,7 +52,7 @@ resource "azurerm_role_assignment" "vault" {
 }
 
 resource "azurerm_container_app" "acme" {
-  name                         = "acme-az-aca"
+  name                         = "acme-azure"
   resource_group_name          = data.azurerm_resource_group.this.name
   container_app_environment_id = data.azurerm_container_app_environment.this.id
   revision_mode                = "Single"
@@ -82,7 +82,7 @@ resource "azurerm_container_app" "acme" {
     max_replicas = 1
 
     container {
-      name   = "acme-az-aca"
+      name   = "acme-azure"
       image  = var.image
       cpu    = 0.25
       memory = "0.5Gi"

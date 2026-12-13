@@ -1,4 +1,4 @@
-module github.com/emilgruzalski/acme-az-aca
+module github.com/emilgruzalski/acme-azure
 
 go 1.27.5
 

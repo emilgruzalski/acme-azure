@@ -11,15 +11,15 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /acme-az-aca ./cmd/acme-az-aca
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /acme-azure ./cmd/acme-azure
 
 FROM gcr.io/distroless/static:nonroot@sha256:d62067879de890a1def9da0e7766b7d20810a5e5555cef8506b752437d7a3e88
 
-COPY --from=builder /acme-az-aca /acme-az-aca
+COPY --from=builder /acme-azure /acme-azure
 
 # 8080: HTTP-01 challenges (the ingress target port); 8081: /healthz, /status.
 EXPOSE 8080 8081
 
 USER nonroot:nonroot
 
-ENTRYPOINT ["/acme-az-aca"]
+ENTRYPOINT ["/acme-azure"]

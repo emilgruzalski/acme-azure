@@ -125,14 +125,14 @@ jobs:
           context: .
           platforms: linux/amd64
           load: true
-          tags: acme-az-aca:scan
+          tags: acme-azure:scan
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Scan image for CVEs
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: acme-az-aca:scan
+          image-ref: acme-azure:scan
           format: sarif
           output: trivy.sarif
           exit-code: '1'
@@ -154,9 +154,9 @@ jobs:
       - name: Generate SBOM (SPDX, uploaded as workflow artifact)
         uses: anchore/sbom-action@v0.24.3
         with:
-          image: acme-az-aca:scan
+          image: acme-azure:scan
           format: spdx-json
-          artifact-name: acme-az-aca-sbom.spdx.json
+          artifact-name: acme-azure-sbom.spdx.json
 
       - name: Push image
         id: push
@@ -207,7 +207,7 @@ jobs:
       - name: Download SBOM
         uses: actions/download-artifact@v8
         with:
-          name: acme-az-aca-sbom.spdx.json
+          name: acme-azure-sbom.spdx.json
           path: sbom
 
       - name: Extract changelog section

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/emilgruzalski/acme-az-aca/internal/config"
+	"github.com/emilgruzalski/acme-azure/internal/config"
 )
 
 // smtpTimeout bounds the whole SMTP session; notifications are sent from the
@@ -151,7 +151,7 @@ func sendMail(cfg config.Config, subject, body string) error {
 // message builds an RFC 5322 message. Date and Message-ID are set here
 // because not every relay adds them, and spam filters penalize their absence.
 func message(from, to, subject, body string, now time.Time) []byte {
-	domain := "acme-az-aca.invalid"
+	domain := "acme-azure.invalid"
 	if at := strings.LastIndex(from, "@"); at >= 0 && at < len(from)-1 {
 		domain = from[at+1:]
 	}
@@ -161,7 +161,7 @@ func message(from, to, subject, body string, now time.Time) []byte {
 		"Message-ID: <" + hex.EncodeToString(id) + "@" + domain + ">\r\n" +
 		"From: " + from + "\r\n" +
 		"To: " + to + "\r\n" +
-		"Subject: [acme-az-aca] " + subject + "\r\n" +
+		"Subject: [acme-azure] " + subject + "\r\n" +
 		"MIME-Version: 1.0\r\n" +
 		"Content-Type: text/plain; charset=UTF-8\r\n" +
 		"\r\n" +

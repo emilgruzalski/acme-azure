@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emilgruzalski/acme-az-aca/internal/acme"
-	"github.com/emilgruzalski/acme-az-aca/internal/keyvault"
+	"github.com/emilgruzalski/acme-azure/internal/acme"
+	"github.com/emilgruzalski/acme-azure/internal/keyvault"
 )
 
 func TestDueReason(t *testing.T) {

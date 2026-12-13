@@ -1,21 +1,21 @@
 # Security Policy
 
-acme-az-aca handles private keys and writes certificates to Azure Key Vault, so security reports are handled ahead of other work.
+acme-azure handles private keys and writes certificates to Azure Key Vault, so security reports are handled ahead of other work.
 
 ## Supported versions
 
-Security fixes are released for the latest minor version only. Pull the newest image (`ghcr.io/emilgruzalski/acme-az-aca:latest`, or the newest `MAJOR.MINOR` tag) to receive them.
+Security fixes are released for the latest minor version only. Pull the newest image (`ghcr.io/emilgruzalski/acme-azure:latest`, or the newest `MAJOR.MINOR` tag) to receive them.
 
 | Version | Supported |
 | --- | --- |
-| Latest minor release (see [Releases](https://github.com/emilgruzalski/acme-az-aca/releases/latest)) | :white_check_mark: |
+| Latest minor release (see [Releases](https://github.com/emilgruzalski/acme-azure/releases/latest)) | :white_check_mark: |
 | Older releases | :x: |
 
 ## Reporting a vulnerability
 
 **Please do not report security vulnerabilities through public GitHub issues, pull requests or discussions.**
 
-Report them privately through GitHub's [private vulnerability reporting](https://github.com/emilgruzalski/acme-az-aca/security/advisories/new) (*Security* tab → *Report a vulnerability*). Only the maintainer can see the report.
+Report them privately through GitHub's [private vulnerability reporting](https://github.com/emilgruzalski/acme-azure/security/advisories/new) (*Security* tab → *Report a vulnerability*). Only the maintainer can see the report.
 
 Please include as much of the following as you can, to help us understand the nature and scope of the issue:
 
@@ -33,13 +33,13 @@ This project is maintained by one person in their spare time, so these are goals
 
 - An acknowledgement of your report within **5 business days**.
 - An initial assessment, and a fix timeline for confirmed issues, within **14 days**.
-- Fixes are released as a patch version with a `Security` entry in the [CHANGELOG](CHANGELOG.md) and a [GitHub Security Advisory](https://github.com/emilgruzalski/acme-az-aca/security/advisories). With your permission, you will be credited in the advisory.
+- Fixes are released as a patch version with a `Security` entry in the [CHANGELOG](CHANGELOG.md) and a [GitHub Security Advisory](https://github.com/emilgruzalski/acme-azure/security/advisories). With your permission, you will be credited in the advisory.
 
 Please keep the report confidential until a fix is released or 90 days have passed, whichever comes first, and do not access, modify or delete data that is not yours while testing.
 
 ## Scope
 
-In scope: the code in this repository and the images published to `ghcr.io/emilgruzalski/acme-az-aca`.
+In scope: the code in this repository and the images published to `ghcr.io/emilgruzalski/acme-azure`.
 
 Out of scope — please report these upstream:
 

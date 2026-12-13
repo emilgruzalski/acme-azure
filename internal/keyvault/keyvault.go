@@ -21,7 +21,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azcertificates"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 
-	"github.com/emilgruzalski/acme-az-aca/internal/pfx"
+	"github.com/emilgruzalski/acme-azure/internal/pfx"
 )
 
 func hasStatus(err error, status int) bool {

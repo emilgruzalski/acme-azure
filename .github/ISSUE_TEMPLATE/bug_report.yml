@@ -5,16 +5,16 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to report a bug! Please check the [Troubleshooting](https://github.com/emilgruzalski/acme-az-aca#troubleshooting) section and [existing issues](https://github.com/emilgruzalski/acme-az-aca/issues) first.
+        Thanks for taking the time to report a bug! Please check the [Troubleshooting](https://github.com/emilgruzalski/acme-azure#troubleshooting) section and [existing issues](https://github.com/emilgruzalski/acme-azure/issues) first.
 
-        **Security vulnerabilities must not be reported here** — see [SECURITY.md](https://github.com/emilgruzalski/acme-az-aca/blob/main/SECURITY.md).
+        **Security vulnerabilities must not be reported here** — see [SECURITY.md](https://github.com/emilgruzalski/acme-azure/blob/main/SECURITY.md).
 
         **Never paste secrets**, tokens, private keys, PFX passwords or SMTP credentials. Domain and vault names may be replaced with placeholders.
   - type: input
     id: version
     attributes:
       label: Version
-      description: Image tag or digest you run (`ghcr.io/emilgruzalski/acme-az-aca:<tag>`), or the commit if you built it yourself.
+      description: Image tag or digest you run (`ghcr.io/emilgruzalski/acme-azure:<tag>`), or the commit if you built it yourself.
       placeholder: 1.3.2
     validations:
       required: true

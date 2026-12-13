@@ -1,6 +1,6 @@
 # Wildcard (or any) certificate over DNS-01 as a scheduled Container Apps job.
 #
-# Creates a user-assigned identity, grants it what acme-az-aca needs on an
+# Creates a user-assigned identity, grants it what acme-azure needs on an
 # existing Key Vault (RBAC permission model) and Azure DNS zone, and runs the
 # image once a day with RUN_ONCE=true. Nothing runs between executions, and
 # no ingress or public endpoint is involved.
@@ -40,7 +40,7 @@ data "azurerm_dns_zone" "this" {
 }
 
 resource "azurerm_user_assigned_identity" "acme" {
-  name                = "id-acme-az-aca"
+  name                = "id-acme-azure"
   location            = data.azurerm_resource_group.this.location
   resource_group_name = data.azurerm_resource_group.this.name
 }
@@ -68,7 +68,7 @@ resource "azurerm_role_assignment" "dns" {
 }
 
 resource "azurerm_container_app_job" "acme" {
-  name                         = "acme-az-aca"
+  name                         = "acme-azure"
   location                     = data.azurerm_resource_group.this.location
   resource_group_name          = data.azurerm_resource_group.this.name
   container_app_environment_id = data.azurerm_container_app_environment.this.id
@@ -91,7 +91,7 @@ resource "azurerm_container_app_job" "acme" {
 
   template {
     container {
-      name   = "acme-az-aca"
+      name   = "acme-azure"
       image  = var.image
       cpu    = 0.25
       memory = "0.5Gi"

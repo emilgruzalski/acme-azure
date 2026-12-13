@@ -1,6 +1,6 @@
 # Deployment examples
 
-Bicep and Terraform templates for the two ways of running acme-az-aca. All of them expect an existing Container Apps environment and a Key Vault that uses the Azure RBAC permission model, create a user-assigned identity with the roles the app needs, and start on the Let's Encrypt **staging** CA.
+Bicep and Terraform templates for the two ways of running acme-azure. All of them expect an existing Container Apps environment and a Key Vault that uses the Azure RBAC permission model, create a user-assigned identity with the roles the app needs, and start on the Let's Encrypt **staging** CA.
 
 | Setup | Challenge | Runs as | Use it for | Bicep | Terraform |
 | --- | --- | --- | --- | --- | --- |
@@ -32,7 +32,7 @@ Once a run has succeeded against staging, deploy again with the production direc
 
 **`job-dns01`** — the identity; **Key Vault Certificates Officer** and **Key Vault Secrets Officer** on the vault; **DNS Zone Contributor** on the zone, which may be in another resource group (in Bicep through [`dns-role.bicep`](bicep/job-dns01/dns-role.bicep)); the scheduled job with `CHALLENGE=dns-01` and `RUN_ONCE=true`. A failed run is not retried at once: it waits for the next schedule.
 
-**`app-http01`** — the identity and the two Key Vault roles; the container app (ingress on 8080 for challenges, liveness probe on 8081, exactly one replica); and an **HTTP route configuration** on the environment that sends `/.well-known/acme-challenge/*` to acme-az-aca and everything else to your app. Container Apps has no per-app path rules, so with HTTP-01 the custom domains are bound to the route configuration rather than to your app. It deploys in two steps — HTTP only first, HTTPS after the certificate exists — as described at the top of the template. In Terraform the route configuration is an `azapi_resource`, because the `azurerm` provider has no resource for it.
+**`app-http01`** — the identity and the two Key Vault roles; the container app (ingress on 8080 for challenges, liveness probe on 8081, exactly one replica); and an **HTTP route configuration** on the environment that sends `/.well-known/acme-challenge/*` to acme-azure and everything else to your app. Container Apps has no per-app path rules, so with HTTP-01 the custom domains are bound to the route configuration rather than to your app. It deploys in two steps — HTTP only first, HTTPS after the certificate exists — as described at the top of the template. In Terraform the route configuration is an `azapi_resource`, because the `azurerm` provider has no resource for it.
 
 ## Permissions
 

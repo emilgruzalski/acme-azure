@@ -1,4 +1,4 @@
-module github.com/emilgruzalski/acme-az-aca/e2e/mockkv
+module github.com/emilgruzalski/acme-azure/e2e/mockkv
 
 go 1.27.5
 
