@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -55,14 +56,16 @@ func run() error {
 		return fmt.Errorf("key vault secrets client: %w", err)
 	}
 
-	accountKey, err := keyvault.AccountKey(ctx, secretsClient, cfg.AccountSecretName)
-	if err != nil {
-		return fmt.Errorf("acme account key: %w", err)
-	}
-	acmeClient, challenge, err := acme.NewClient(cfg.Email, cfg.ACMECAURL, accountKey)
-	if err != nil {
-		return err
-	}
+	// Nothing below talks to Key Vault or the CA yet: the account key, the
+	// CA's directory and the registration are fetched by the first cycle and
+	// retried by the next one, so an outage at startup is not fatal.
+	acmeClient, challenge := acme.New(acme.Options{
+		Email: cfg.Email,
+		CAURL: cfg.ACMECAURL,
+		AccountKey: func(ctx context.Context) (crypto.PrivateKey, error) {
+			return keyvault.AccountKey(ctx, secretsClient, cfg.AccountSecretName)
+		},
+	})
 
 	// Challenges are served on the ingress target port; health and status
 	// on a separate port the ingress does not expose, so /status error
@@ -151,7 +154,7 @@ func processCertificates(ctx context.Context, acmeClient *acme.Client, kvClient 
 	}
 	slog.Info("certificate renewal needed", "reason", reason)
 
-	certPEM, keyPEM, err := acmeClient.Obtain(cfg.Domains)
+	certPEM, keyPEM, err := acmeClient.Obtain(ctx, cfg.Domains)
 	if err != nil {
 		return err
 	}

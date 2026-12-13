@@ -83,10 +83,9 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$E2E_APP_PORT/st
 [ "$code" = 404 ] || fail "/status reachable on the challenge port (HTTP $code)"
 echo "ok: /status not served on the challenge port"
 
-step "2. restart reuses the account key and skips a valid certificate"
+step "2. restart skips a valid certificate"
 start_app
 wait_log 'certificate still valid, skipping|certificate renewed|certificate cycle failed'
-assert_log 'acme account key loaded from key vault'
 assert_log 'certificate still valid, skipping'
 expect "no new import" '.imports == 1' "$(kv_state)"
 
@@ -95,6 +94,7 @@ domains3=dev.example.test,prd.example.test,api.example.test
 start_app E2E_DOMAINS=$domains3
 wait_log 'certificate renewed|certificate cycle failed'
 assert_log 'domains changed: missing \[api.example.test\]'
+assert_log 'acme account key loaded from key vault'
 assert_log 'certificate renewed'
 state=$(kv_state)
 expect "second import" '.imports == 2' "$state"
@@ -126,7 +126,24 @@ fi
 echo "ok: no certificate requested"
 expect "/status unhealthy" '.healthy == false and (.last_error | length) > 0' "$(app_status)"
 
-step "7. SIGTERM shuts down cleanly"
+step "7. a CA outage at startup fails the cycle instead of exiting, and the retry recovers"
+compose start kv >/dev/null
+deadline=$((SECONDS + 30))
+until kv_state >/dev/null 2>&1; do
+  [ $SECONDS -lt $deadline ] || fail "mockkv did not come back"
+  sleep 1
+done
+compose stop pebble >/dev/null
+start_app E2E_RETRY_INTERVAL=5s
+wait_log 'certificate cycle failed' 60
+assert_log 'acme client: get directory'
+[ "$(docker inspect "$(compose ps -aq app)" --format '{{.State.Status}}')" = running ] || fail "the app exited during the CA outage"
+echo "ok: app still running"
+compose start pebble >/dev/null
+wait_log 'certificate renewed' 120
+expect "/status healthy again" '.healthy == true' "$(app_status)"
+
+step "8. SIGTERM shuts down cleanly"
 compose stop app >/dev/null
 wait_log 'shutting down' 10
 code=$(docker inspect "$(compose ps -aq app)" --format '{{.State.ExitCode}}')

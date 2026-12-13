@@ -24,10 +24,13 @@ import (
 	"github.com/emilgruzalski/acme-az-aca/internal/pfx"
 )
 
-func isNotFound(err error) bool {
+func hasStatus(err error, status int) bool {
 	var respErr *azcore.ResponseError
-	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound
+	return errors.As(err, &respErr) && respErr.StatusCode == status
 }
+
+func isNotFound(err error) bool  { return hasStatus(err, http.StatusNotFound) }
+func isForbidden(err error) bool { return hasStatus(err, http.StatusForbidden) }
 
 // TagCA is the certificate tag recording the ACME directory a certificate
 // was issued from, so switching ACME_CA_URL (staging → production) reissues
@@ -124,8 +127,9 @@ func domainDiff(sans, domains []string) (missing, extra []string) {
 // AccountKey returns the ACME account key persisted in Key Vault,
 // creating and storing one on first run so restarts reuse the same LE
 // account instead of registering a new one (LE limits new registrations).
-// Persistence failures fall back to an ephemeral key so missing secret
-// permissions never block certificate renewal.
+// Missing secret permissions (403 on read, any failure on write) fall back
+// to an ephemeral key, so they never block certificate renewal. Any other
+// read failure is returned: an outage must not silently switch accounts.
 func AccountKey(ctx context.Context, secrets *azsecrets.Client, secretName string) (crypto.PrivateKey, error) {
 	if secretName == "" {
 		slog.Info("acme account key persistence disabled, using ephemeral account")
@@ -146,9 +150,15 @@ func AccountKey(ctx context.Context, secrets *azsecrets.Client, secretName strin
 		return key, nil
 	case isNotFound(err):
 		// First run: generate below and persist.
-	default:
-		slog.Warn("reading acme account key failed, using ephemeral account", "secret", secretName, "error", err)
+	case isForbidden(err):
+		// The identity may not read secrets: renewal still works, with a
+		// new ACME account per process.
+		slog.Warn("no permission to read the acme account key, using ephemeral account", "secret", secretName, "error", err)
 		return rsa.GenerateKey(rand.Reader, 2048)
+	default:
+		// An outage or throttling: fail the cycle and try again, rather
+		// than silently switching to another ACME account.
+		return nil, fmt.Errorf("reading acme account key from secret %q: %w", secretName, err)
 	}
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)

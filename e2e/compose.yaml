@@ -49,6 +49,7 @@ services:
       AZURE_KEYVAULT_NAME: testkv
       ACME_CA_URL: https://pebble:14000/dir
       RENEW_BEFORE_DAYS: ${E2E_RENEW_BEFORE_DAYS:-30}
+      RETRY_INTERVAL: ${E2E_RETRY_INTERVAL:-1h}
       # Managed identity the way Container Apps provides it.
       IDENTITY_ENDPOINT: http://10.30.0.4:8081/msi/token
       IDENTITY_HEADER: e2e-identity-header

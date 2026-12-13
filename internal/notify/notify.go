@@ -19,19 +19,30 @@ import (
 // renewal loop, so a hung server must not stall certificate processing.
 const smtpTimeout = 30 * time.Second
 
-// Notifier mails the outcome of renewal cycles, but only when it changes: the
-// first failure of a streak, a failure with a different error, and the
-// recovery. A cycle that keeps failing the same way every retry is mailed
-// once, not every hour.
+// reminderEvery is how often a failure streak is mailed again after its
+// first message.
+const reminderEvery = 24 * time.Hour
+
+// Notifier mails the outcome of renewal cycles without repeating itself: the
+// first failure of a streak, a reminder at most once a day while the streak
+// lasts, and the recovery. Retries in between send nothing.
+//
+// The streak is tracked by count and time, not by comparing error texts:
+// those differ from one attempt to the next (a failed validation quotes the
+// challenge token), so two failures with the same cause rarely look equal.
 type Notifier struct {
-	cfg     config.Config
-	send    func(subject, body string) error
-	failing string // error of the current failure streak, "" when healthy
+	cfg  config.Config
+	send func(subject, body string) error
+	now  func() time.Time
+
+	failures int       // length of the current failure streak
+	since    time.Time // when the streak began
+	lastSent time.Time // when the streak was last mailed
 }
 
 // New returns a Notifier; it sends nothing when NOTIFY_EMAIL_ENABLED is off.
 func New(cfg config.Config) *Notifier {
-	n := &Notifier{cfg: cfg}
+	n := &Notifier{cfg: cfg, now: time.Now}
 	n.send = func(subject, body string) error { return sendMail(n.cfg, subject, body) }
 	return n
 }
@@ -39,16 +50,26 @@ func New(cfg config.Config) *Notifier {
 // Cycle reports the outcome of one renewal cycle. Delivery failures are
 // logged, never returned: a broken mail server must not fail renewals.
 func (n *Notifier) Cycle(domains []string, err error) {
+	now := n.now()
 	var subject, body string
 	switch {
-	case err != nil && err.Error() != n.failing:
-		n.failing = err.Error()
+	case err != nil:
+		n.failures++
+		if n.failures == 1 {
+			n.since = now
+		} else if now.Sub(n.lastSent) < reminderEvery {
+			return
+		}
+		n.lastSent = now
 		subject = "Certificate renewal failing"
-		body = fmt.Sprintf("Domains: %v\n\n%v\n\nThe cycle is retried with backoff; you will get one more message when it recovers or the error changes.", domains, err)
-	case err == nil && n.failing != "":
-		n.failing = ""
+		body = fmt.Sprintf("Domains: %v\nFailing since: %s (%d attempts)\n\nLast error:\n%v\n\n"+
+			"The cycle is retried with backoff. You will get a reminder once a day while it keeps failing, and a message when it recovers.",
+			domains, n.since.UTC().Format(time.RFC1123), n.failures, err)
+	case n.failures > 0:
 		subject = "Certificate renewal recovered"
-		body = fmt.Sprintf("Domains: %v\n\nThe last renewal cycle succeeded.", domains)
+		body = fmt.Sprintf("Domains: %v\n\nThe last renewal cycle succeeded, after %d failed attempts since %s.",
+			domains, n.failures, n.since.UTC().Format(time.RFC1123))
+		n.failures = 0
 	default:
 		return
 	}
