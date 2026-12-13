@@ -108,7 +108,10 @@ start_app E2E_DOMAINS=$domains3 E2E_RENEW_BEFORE_DAYS=100
 wait_log 'certificate renewed|certificate cycle failed'
 assert_log 'certificate renewed'
 expect "third import" '.imports == 3' "$(kv_state)"
-compose logs --no-color pebble | grep -q 'is a replacement of' || fail "the renewal order did not replace the previous certificate (ARI)"
+# Read into a variable first, like app_logs: grep -q in a pipe under pipefail
+# fails when it exits early and docker gets SIGPIPE.
+pebble_logs=$(compose logs --no-color pebble 2>/dev/null || true)
+grep -q 'is a replacement of' <<<"$pebble_logs" || fail "the renewal order did not replace the previous certificate (ARI)"
 echo "ok: renewal order replaces the previous certificate"
 
 step "5. a domain removed from DOMAINS triggers a reissue"
