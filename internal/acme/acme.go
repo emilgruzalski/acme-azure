@@ -3,6 +3,7 @@
 package acme
 
 import (
+	"context"
 	"crypto"
 	"crypto/x509"
 	"errors"
@@ -76,15 +77,9 @@ func (p *ChallengeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(keyAuth))
 }
 
-// Client issues certificates from an ACME CA. The account is registered on
-// first use rather than at startup, so a CA outage when the container starts
-// fails one cycle (and is retried) instead of crash-looping the process.
-type Client struct {
-	lego    *lego.Client
-	user    *acmeUser
-	caURL   string
-	profile string
-}
+// KeyFunc loads the ACME account key. It is called from a renewal cycle,
+// not at startup, and again on the next cycle if it fails.
+type KeyFunc func(ctx context.Context) (crypto.PrivateKey, error)
 
 // KeyTypes maps the KEY_TYPE setting to lego's key types. Container Apps
 // does not accept P-384 certificates, so ec384 is only for other consumers
@@ -97,11 +92,11 @@ var KeyTypes = map[string]certcrypto.KeyType{
 	"ec384":   certcrypto.EC384,
 }
 
-// Options selects the CA and how domain control is proven.
+// Options selects the CA, the account and how domain control is proven.
 type Options struct {
 	Email      string
 	CAURL      string
-	AccountKey crypto.PrivateKey
+	AccountKey KeyFunc
 
 	Challenge   string // config.ChallengeHTTP01 or config.ChallengeDNS01
 	DNSProvider string // config.DNSProviderAzure or config.DNSProviderHTTPReq
@@ -117,53 +112,86 @@ type Options struct {
 	DNSPropagationWait time.Duration
 }
 
-// NewClient prepares an ACME client. For HTTP-01 it also returns the
-// challenge handler, which the caller must serve on the port the ingress
-// routes /.well-known/acme-challenge/ to; for DNS-01 the handler is nil. It
-// makes no network calls beyond fetching the CA's directory.
-func NewClient(opts Options) (*Client, *ChallengeProvider, error) {
-	user := &acmeUser{Email: opts.Email, key: opts.AccountKey}
-	legoCfg := lego.NewConfig(user)
-	legoCfg.CADirURL = opts.CAURL
-	if opts.KeyType != "" {
-		kt, ok := KeyTypes[opts.KeyType]
+// Client issues certificates from an ACME CA. Nothing is contacted until the
+// first cycle needs it: the account key, the CA's directory, the DNS provider
+// and the account registration are all set up on first use, and whatever
+// failed is tried again on the next cycle. A Key Vault, CA or Azure outage
+// while the container starts therefore fails one cycle instead of
+// crash-looping the process.
+type Client struct {
+	opts      Options
+	challenge *ChallengeProvider // nil with DNS-01
+
+	user *acmeUser    // set once the account key is loaded
+	lego *lego.Client // set once the CA's directory is fetched
+}
+
+// New returns a client and, for HTTP-01, the challenge handler, which the
+// caller must serve on the port the ingress routes
+// /.well-known/acme-challenge/ to; for DNS-01 the handler is nil. It makes no
+// network calls.
+func New(opts Options) (*Client, *ChallengeProvider) {
+	var challenge *ChallengeProvider
+	if opts.Challenge != config.ChallengeDNS01 {
+		challenge = &ChallengeProvider{tokens: make(map[string]string)}
+	}
+	return &Client{opts: opts, challenge: challenge}, challenge
+}
+
+// connect loads the account key, fetches the CA's directory and sets up the
+// challenge provider, once each.
+func (c *Client) connect(ctx context.Context) error {
+	if c.user == nil {
+		key, err := c.opts.AccountKey(ctx)
+		if err != nil {
+			return fmt.Errorf("acme account key: %w", err)
+		}
+		c.user = &acmeUser{Email: c.opts.Email, key: key}
+	}
+	if c.lego != nil {
+		return nil
+	}
+
+	legoCfg := lego.NewConfig(c.user)
+	legoCfg.CADirURL = c.opts.CAURL
+	if c.opts.KeyType != "" {
+		kt, ok := KeyTypes[c.opts.KeyType]
 		if !ok {
-			return nil, nil, fmt.Errorf("unknown key type %q", opts.KeyType)
+			return fmt.Errorf("unknown key type %q", c.opts.KeyType)
 		}
 		legoCfg.Certificate.KeyType = kt
 	}
-
-	client, err := lego.NewClient(legoCfg)
+	client, err := lego.NewClient(legoCfg) // fetches the directory
 	if err != nil {
-		return nil, nil, fmt.Errorf("acme client: %w", err)
+		return fmt.Errorf("acme client: %w", err)
 	}
 
-	var httpChallenge *ChallengeProvider
-	switch opts.Challenge {
-	case config.ChallengeDNS01:
-		provider, err := newDNSProvider(opts.DNSProvider)
+	if c.challenge != nil {
+		if err := client.Challenge.SetHTTP01Provider(c.challenge); err != nil {
+			return fmt.Errorf("acme http-01 provider: %w", err)
+		}
+	} else {
+		provider, err := newDNSProvider(c.opts.DNSProvider)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 		dnsOpts := []dns01.ChallengeOption{
-			dns01.CondOption(len(opts.DNSResolvers) > 0,
-				dns01.AddRecursiveNameservers(dns01.ParseNameservers(opts.DNSResolvers))),
-			dns01.CondOption(opts.DNSPropagationWait > 0,
-				dns01.PropagationWait(opts.DNSPropagationWait, true)),
+			dns01.CondOption(len(c.opts.DNSResolvers) > 0,
+				dns01.AddRecursiveNameservers(dns01.ParseNameservers(c.opts.DNSResolvers))),
+			dns01.CondOption(c.opts.DNSPropagationWait > 0,
+				dns01.PropagationWait(c.opts.DNSPropagationWait, true)),
 		}
 		if err := client.Challenge.SetDNS01Provider(provider, dnsOpts...); err != nil {
-			return nil, nil, fmt.Errorf("acme dns-01 provider: %w", err)
-		}
-	default:
-		httpChallenge = &ChallengeProvider{tokens: make(map[string]string)}
-		if err := client.Challenge.SetHTTP01Provider(httpChallenge); err != nil {
-			return nil, nil, fmt.Errorf("acme http-01 provider: %w", err)
+			return fmt.Errorf("acme dns-01 provider: %w", err)
 		}
 	}
-	return &Client{lego: client, user: user, caURL: opts.CAURL, profile: opts.Profile}, httpChallenge, nil
+	c.lego = client
+	return nil
 }
 
-// newDNSProvider builds the lego DNS provider from its environment variables.
+// newDNSProvider builds the lego DNS provider from its environment
+// variables. The Azure provider looks the DNS zones up in Azure Resource
+// Graph right here, which is why this runs in a cycle and not at startup.
 func newDNSProvider(name string) (challenge.Provider, error) {
 	switch name {
 	case config.DNSProviderAzure:
@@ -194,19 +222,24 @@ func (c *Client) register() error {
 		return fmt.Errorf("acme registration: %w", err)
 	}
 	c.user.Registration = reg
-	slog.Info("acme account registered", "email", c.user.Email, "ca", c.caURL)
+	slog.Info("acme account registered", "email", c.user.Email, "ca", c.opts.CAURL)
 	return nil
 }
 
 // Obtain issues a certificate covering domains and returns the PEM bundle
 // (leaf first) and the PEM private key. replaces, when not nil, is the
 // certificate this one supersedes: the order then tells the CA so (RFC 9773
-// section 5), which Let's Encrypt exempts from its rate limits.
-func (c *Client) Obtain(domains []string, replaces *x509.Certificate) (certPEM, keyPEM []byte, err error) {
+// section 5). Let's Encrypt exempts such an order from its rate limits when
+// it comes from the account that holds the certificate, inside the window
+// the CA suggested for it.
+func (c *Client) Obtain(ctx context.Context, domains []string, replaces *x509.Certificate) (certPEM, keyPEM []byte, err error) {
+	if err := c.connect(ctx); err != nil {
+		return nil, nil, err
+	}
 	if err := c.register(); err != nil {
 		return nil, nil, err
 	}
-	req := certificate.ObtainRequest{Domains: domains, Bundle: true, Profile: c.profile}
+	req := certificate.ObtainRequest{Domains: domains, Bundle: true, Profile: c.opts.Profile}
 	if replaces != nil {
 		if id, err := certificate.MakeARICertID(replaces); err == nil {
 			req.ReplacesCertID = id
@@ -244,7 +277,10 @@ type Window struct {
 
 // RenewalWindow asks the CA when it wants leaf renewed (ACME Renewal
 // Information, RFC 9773). ok is false when the CA does not offer ARI.
-func (c *Client) RenewalWindow(leaf *x509.Certificate) (w Window, ok bool, err error) {
+func (c *Client) RenewalWindow(ctx context.Context, leaf *x509.Certificate) (w Window, ok bool, err error) {
+	if err := c.connect(ctx); err != nil {
+		return Window{}, false, err
+	}
 	info, err := c.lego.Certificate.GetRenewalInfo(certificate.RenewalInfoRequest{Cert: leaf})
 	if errors.Is(err, api.ErrNoARI) {
 		return Window{}, false, nil
@@ -252,11 +288,24 @@ func (c *Client) RenewalWindow(leaf *x509.Certificate) (w Window, ok bool, err e
 	if err != nil {
 		return Window{}, false, fmt.Errorf("renewal info: %w", err)
 	}
-	return Window{
+	w = Window{
 		Start:          info.SuggestedWindow.Start,
 		End:            info.SuggestedWindow.End,
 		ExplanationURL: info.ExplanationURL,
-	}, true, nil
+	}
+	if !w.usable() {
+		// Acting on it would mean "renew now", on every cycle.
+		return Window{}, false, fmt.Errorf("renewal info: the CA returned an unusable window (%s to %s)",
+			w.Start.UTC().Format(time.RFC3339), w.End.UTC().Format(time.RFC3339))
+	}
+	return w, true, nil
+}
+
+// usable reports whether the window is one RFC 9773 allows: both ends set,
+// the end after the start. A CA that does not know the certificate may
+// answer with an empty one.
+func (w Window) usable() bool {
+	return !w.Start.IsZero() && w.End.After(w.Start)
 }
 
 // RenewAt picks the moment inside the window at which leaf should be

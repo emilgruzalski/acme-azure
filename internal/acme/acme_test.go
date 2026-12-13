@@ -163,3 +163,23 @@ func TestKeyTypesMatchConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowUsable(t *testing.T) {
+	start := time.Date(2027, 2, 10, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		w    Window
+		want bool
+	}{
+		{"two days", Window{Start: start, End: start.Add(48 * time.Hour)}, true},
+		{"empty, as from a CA that does not know the certificate", Window{}, false},
+		{"no start", Window{End: start}, false},
+		{"end before start", Window{Start: start, End: start.Add(-time.Hour)}, false},
+		{"zero length", Window{Start: start, End: start}, false},
+	}
+	for _, tc := range tests {
+		if got := tc.w.usable(); got != tc.want {
+			t.Errorf("%s: usable = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

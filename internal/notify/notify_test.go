@@ -9,20 +9,42 @@ import (
 	"github.com/emilgruzalski/acme-az-aca/internal/config"
 )
 
-func TestNotifierSendsOnlyOnChange(t *testing.T) {
+func TestNotifierMailsStreaksNotAttempts(t *testing.T) {
 	n := New(config.Config{NotifyEnabled: true})
+	clock := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	n.now = func() time.Time { return clock }
 	var sent []string
-	n.send = func(subject, _ string) error { sent = append(sent, subject); return nil }
+	n.send = func(subject, body string) error {
+		sent = append(sent, subject)
+		if subject == "Certificate renewal failing" && !strings.Contains(body, "attempts)") {
+			t.Errorf("failure mail lacks the attempt count:\n%s", body)
+		}
+		return nil
+	}
+	step := func(after time.Duration, err error) {
+		clock = clock.Add(after)
+		n.Cycle([]string{"example.com"}, err)
+	}
+	// Each attempt fails with a different text, as real validation errors do.
+	fail := func(token string) error {
+		return errors.New("invalid response from /.well-known/acme-challenge/" + token)
+	}
 
-	domains := []string{"example.com"}
-	n.Cycle(domains, nil)                       // healthy from the start: nothing
-	n.Cycle(domains, errors.New("dns timeout")) // first failure
-	n.Cycle(domains, errors.New("dns timeout")) // same failure on retry: nothing
-	n.Cycle(domains, errors.New("rate limit"))  // different failure
-	n.Cycle(domains, nil)                       // recovery
-	n.Cycle(domains, nil)                       // still healthy: nothing
+	step(0, nil)                    // healthy from the start: nothing
+	step(0, fail("aaa"))            // first failure: mail
+	step(time.Hour, fail("bbb"))    // retry, other text: nothing
+	step(2*time.Hour, fail("ccc"))  // nothing
+	step(4*time.Hour, fail("ddd"))  // nothing
+	step(17*time.Hour, fail("eee")) // 24h after the first mail: reminder
+	step(time.Hour, fail("fff"))    // nothing
+	step(time.Hour, nil)            // recovery: mail
+	step(24*time.Hour, nil)         // still healthy: nothing
+	step(time.Hour, fail("ggg"))    // a new streak: mail straight away
 
-	want := []string{"Certificate renewal failing", "Certificate renewal failing", "Certificate renewal recovered"}
+	want := []string{
+		"Certificate renewal failing", "Certificate renewal failing",
+		"Certificate renewal recovered", "Certificate renewal failing",
+	}
 	if strings.Join(sent, "|") != strings.Join(want, "|") {
 		t.Errorf("sent %q, want %q", sent, want)
 	}

@@ -97,7 +97,9 @@ resource job 'Microsoft.App/jobs@2025-07-01' = {
     configuration: {
       triggerType: 'Schedule'
       replicaTimeout: 900
-      replicaRetryLimit: 1
+      // A failed run waits for the next schedule: re-running it at once
+      // would only repeat the failed validation against the CA's limits.
+      replicaRetryLimit: 0
       scheduleTriggerConfig: {
         cronExpression: cronExpression
         parallelism: 1

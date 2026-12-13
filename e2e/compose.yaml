@@ -51,6 +51,7 @@ services:
       AZURE_KEYVAULT_NAME: testkv
       ACME_CA_URL: https://pebble:14000/dir
       RENEW_BEFORE_DAYS: ${E2E_RENEW_BEFORE_DAYS:-30}
+      RETRY_INTERVAL: ${E2E_RETRY_INTERVAL:-1h}
       AZURE_CERT_NAME: ${E2E_CERT_NAME:-acme-cert}
       CHALLENGE: ${E2E_CHALLENGE:-http-01}
       RUN_ONCE: ${E2E_RUN_ONCE:-false}

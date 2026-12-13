@@ -68,7 +68,7 @@ func TestRenewBeforeFollowsLifetime(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := renewBefore(tc.leaf, tc.days); got != tc.want {
+			if got := RenewBefore(tc.leaf, tc.days); got != tc.want {
 				t.Errorf("got %s, want %s", got, tc.want)
 			}
 		})
