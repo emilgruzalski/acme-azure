@@ -161,7 +161,7 @@ az containerapp job create \
   --trigger-type Schedule \
   --cron-expression "17 3 * * *" \
   --replica-timeout 900 \
-  --replica-retry-limit 1 \
+  --replica-retry-limit 0 \
   --mi-user-assigned <identity-resource-id> \
   --env-vars \
     DOMAINS="*.example.com,example.com" \
@@ -173,7 +173,7 @@ az containerapp job create \
     AZURE_CLIENT_ID="<identity-client-id>"
 ```
 
-`AZURE_CLIENT_ID` tells `DefaultAzureCredential` which user-assigned identity to use. The cron expression is in UTC; pick an odd minute so that not every deployment hits Let's Encrypt on the hour. A failed run exits with code 1, so it shows up as a failed execution in the job's history, and is retried at the next schedule. Bind the certificate to the environment once, as in [Bind the certificate](#bind-the-certificate-in-container-apps).
+`AZURE_CLIENT_ID` tells `DefaultAzureCredential` which user-assigned identity to use. The cron expression is in UTC; pick an odd minute so that not every deployment hits Let's Encrypt on the hour. A failed run exits with code 1, so it shows up as a failed execution in the job's history, and is tried again at the next schedule — `--replica-retry-limit 0` keeps Container Apps from re-running it straight away, which would only double the failed validations counted against Let's Encrypt's limits. A single run keeps no state between executions, so with notifications on, every failed run sends one email. Bind the certificate to the environment once, as in [Bind the certificate](#bind-the-certificate-in-container-apps).
 
 ### Get an email when a cycle fails
 
@@ -185,7 +185,7 @@ SMTP_USERNAME=your-email@gmail.com
 SMTP_PASSWORD=your-app-password   # App Password, not your account password
 ```
 
-Notifications go to `SMTP_TO` (default: `EMAIL`) from `SMTP_FROM` (default: `EMAIL`). One message goes out when renewal starts failing, another if the error changes, and one when it recovers — a cycle that keeps failing the same way is not mailed on every retry. With `RUN_ONCE` each run starts afresh, so every failed run sends one message. Port `465` uses implicit TLS; any other port upgrades with STARTTLS when the server offers it. The app refuses to start when notifications are on but the SMTP settings are incomplete. Store `SMTP_PASSWORD` as a Container Apps secret, not a plain environment variable.
+Notifications go to `SMTP_TO` (default: `EMAIL`) from `SMTP_FROM` (default: `EMAIL`). One message goes out when renewal starts failing, a reminder at most once a day while it keeps failing, and one when it recovers — retries in between send nothing. Port `465` uses implicit TLS; any other port upgrades with STARTTLS when the server offers it. The app refuses to start when notifications are on but the SMTP settings are incomplete. Store `SMTP_PASSWORD` as a Container Apps secret, not a plain environment variable. With `RUN_ONCE` each run starts afresh, so every failed run sends one message.
 
 ### Run locally
 
@@ -237,7 +237,7 @@ On each cycle (default: 24h):
 4. Convert PEM → PFX in memory (no OpenSSL, handles RSA and ECDSA).
 5. Import the PFX into Key Vault, tagged `acme-ca=<directory URL>`. Container Apps picks it up for custom domain bindings within 12 hours.
 
-If any step fails, an error notification goes out (when SMTP is configured) and the cycle retries after `RETRY_INTERVAL` (default: 1h), then 2h, 4h and so on up to the check interval, so a broken ingress or DNS record costs a few failed validations a day rather than one an hour. The ACME account is registered on the first cycle, not at startup, so a CA outage when the container starts is retried the same way instead of crash-looping. All waits are randomized by ±10% (a 24h interval lands anywhere between 21.6h and 26.4h), so instances started together, such as several apps rolled out by one pipeline, drift apart instead of contacting Let's Encrypt at the same moment every day. The outcome of the last cycle is exposed as JSON at `/status`.
+If any step fails, an error notification goes out (when SMTP is configured) and the cycle retries after `RETRY_INTERVAL` (default: 1h), then 2h, 4h and so on up to the check interval, so a broken ingress or DNS record costs a few failed validations a day rather than one an hour. Nothing is contacted at startup: the ACME account key is read from Key Vault, the CA's directory fetched, the DNS provider set up (the Azure one looks your zones up in Azure Resource Graph) and the account registered by the first cycle that needs them, so a Key Vault, CA or Azure outage when the container starts is retried the same way instead of crash-looping. All waits are randomized by ±10% (a 24h interval lands anywhere between 21.6h and 26.4h), so instances started together, such as several apps rolled out by one pipeline, drift apart instead of contacting Let's Encrypt at the same moment every day. The outcome of the last cycle is exposed as JSON at `/status`.
 
 The ACME account key is persisted as a Key Vault secret (default name: `acme-account-key`), so restarts reuse the same Let's Encrypt account instead of registering a new one each time — Let's Encrypt rate-limits new registrations per IP.
 
@@ -250,7 +250,7 @@ Let's Encrypt couldn't reach port 80. Check that the `/.well-known/acme-challeng
 The identity lacks **DNS Zone Contributor** on the zone, or `AZURE_SUBSCRIPTION_ID` / `AZURE_RESOURCE_GROUP` point elsewhere. For a delegated subzone set `AZURE_ZONE_NAME`. A propagation timeout usually means the resolver the container uses sees a different (private) view of the zone: set `DNS_RESOLVERS` to public resolvers.
 
 **Key Vault access denied**
-The identity (managed or service principal) is missing the `Key Vault Certificates Officer` role assignment on the vault. If the vault is still on the legacy access policy model, the equivalent permissions are `get` and `import` on certificates. A warning about the ACME account key means the identity additionally lacks `Key Vault Secrets Officer` (`get`/`set` on secrets) — renewal still works, but each restart registers a new Let's Encrypt account.
+The identity (managed or service principal) is missing the `Key Vault Certificates Officer` role assignment on the vault. If the vault is still on the legacy access policy model, the equivalent permissions are `get` and `import` on certificates. A warning about the ACME account key means the identity additionally lacks `Key Vault Secrets Officer` (`get`/`set` on secrets) — renewal still works, but each restart registers a new Let's Encrypt account. Only a permission error (403) falls back like this; any other failure reading the key fails the cycle and is retried, so an outage never switches accounts behind your back.
 
 **Is it healthy right now?**
 `GET :8081/status` (from inside the environment, or with `docker run -p 8081:8081` locally) returns the outcome of the last renewal cycle as JSON (`healthy`, `last_check`, `last_success`, `last_error`). `/healthz` is a pure liveness probe and always returns 200 while the process runs.
