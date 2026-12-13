@@ -33,6 +33,10 @@ The project is maintained again: the "no longer maintained" notice is gone from 
 
 - README: switching from the staging to the production CA now says to delete the staging certificate or change `AZURE_CERT_NAME` — the renewal check does not look at the issuer, so a valid staging certificate was kept. Troubleshooting refers to the log lines the app actually writes (`certificate renewed`, `uploading to key vault`) instead of a nonexistent `importing certificate`.
 
+### Security
+
+- Go 1.27.4 → 1.27.5 and `golang.org/x/net` `v0.62.0` → `v0.64.0`, fixing [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052) in HTTP/2 (`net/http` and `x/net/http2`). `govulncheck` reports it as reachable through the Key Vault and identity clients and the HTTP listeners, and it failed the `govulncheck` job on every pull request. The `golang:1.27` builder in the Dockerfile and in the e2e mock is pinned to the digest carrying 1.27.5 (`69a6673`), and the `go` directive of both modules follows it. The other `golang.org/x/*` modules move with `x/net`: `crypto` `v0.60.0`, `mod` `v0.42.0`, `sync` `v0.25.0`, `sys` `v0.50.0`, `text` `v0.44.0`, `tools` `v0.52.0`.
+
 ## [1.3.2] - 2026-11-21
 
 ### Changed
