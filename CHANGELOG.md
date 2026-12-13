@@ -6,17 +6,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- Community health files: [CONTRIBUTING.md](CONTRIBUTING.md) (development setup, coding guidelines, pull request and release process), [SECURITY.md](SECURITY.md) (private vulnerability reporting and supported versions), [SUPPORT.md](SUPPORT.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (Contributor Covenant 2.1), issue forms for bug reports and feature requests, and a pull request template.
+The project is maintained again: the "no longer maintained" notice is gone from the README.
 
 ### Changed
 
-- README restructured to the layout shared with [detect-project](https://github.com/emilgruzalski/detect-project): introduction with key features, Requirements, Quick start, Configuration (now with an Endpoints table), Recipes (staging CA, email notifications, running locally, building from source), How it works, Troubleshooting, Security, Support and License. The Development section moved to CONTRIBUTING.md; added Security scan, release and license badges.
+- **Breaking:** HTTP-01 challenges are served on port `8080` (`HTTP_ADDR`) instead of `80`, so the `nonroot` image no longer depends on the runtime allowing unprivileged processes to bind ports below 1024. Set the Container Apps ingress `--target-port 8080`; the public port stays 80.
+- **Breaking:** `/healthz` and `/status` moved to a separate admin listener on port `8081` (`ADMIN_ADDR`), which the ingress does not expose. `/status` reports raw error messages (vault names, CA responses), and until now anyone on the internet could read them. Point liveness probes at `8081`.
+- Failed cycles retry with exponential backoff: `RETRY_INTERVAL` (default 1h), then twice that after each further failure, up to `CHECK_INTERVAL`. A broken ingress rule or DNS record used to cost a failed Let's Encrypt validation, and a notification email, every hour.
+- Error emails are sent once when a failure streak starts, as a reminder at most once a day while it lasts, and once more on recovery ("Certificate renewal recovered"), instead of after every failed cycle. The streak is tracked by count and time rather than by comparing error texts, which differ between attempts (a failed validation quotes the challenge token). Messages carry `Date` and `Message-ID` headers and a `[acme-az-aca]` subject prefix.
+- Nothing is contacted at startup any more. The ACME account key is read from Key Vault, the CA's directory fetched and the account registered by the first cycle that needs them, and whatever failed is tried again on the next cycle. A Key Vault or Let's Encrypt outage while the container starts now fails one cycle, which is retried, instead of crash-looping the process.
+- Reading the ACME account key falls back to an ephemeral account only when the identity lacks permission (403). Any other failure (an outage, throttling) fails the cycle and is retried; it used to switch silently to a new Let's Encrypt account for the life of the process.
+- The renewal check compares the certificate's names with `DOMAINS` exactly: removing a domain now reissues too (before, only a missing one did), and a wildcard such as `*.example.com` in `DOMAINS` is matched as written. The log line `certificate renewal needed` says why.
+- `EMAIL` is optional. Let's Encrypt stopped sending expiry emails in 2025; it remains the default sender and recipient of notifications.
+- `DOMAINS` is trimmed, lowercased and de-duplicated, so `a.example.com, b.example.com` (with a space) works.
+- With `NOTIFY_EMAIL_ENABLED=true`, incomplete SMTP settings now stop the app at startup instead of failing each notification.
+- README restructured: introduction with key features, Requirements, Quick start, Configuration (now with an Endpoints table), Recipes (staging CA, email notifications, running locally, building from source), How it works, Troubleshooting, Security, Support and License. The Development section moved to CONTRIBUTING.md; added Security scan, release and license badges.
+
+### Added
+
+- Certificates are imported with an `acme-ca` tag holding the ACME directory URL. When `ACME_CA_URL` changes, typically from the staging to the production CA, the next cycle reissues instead of keeping the still-valid staging certificate. Certificates imported by earlier versions have no tag and are judged as before.
+- `AZURE_KEYVAULT_URL`, the full vault URL, for Key Vaults outside the public cloud (Azure China, Azure Government). `AZURE_KEYVAULT_NAME` still works and assumes `vault.azure.net`.
+- SMTP over implicit TLS when `SMTP_PORT` is `465`.
+- e2e: a removed domain triggers a reissue; the certificate carries its CA tag; `/status` is not served on the challenge port; a CA outage at startup fails the cycle without exiting and the retry recovers.
+- Community health files: [CONTRIBUTING.md](CONTRIBUTING.md) (development setup, coding guidelines, pull request and release process), [SECURITY.md](SECURITY.md) (private vulnerability reporting and supported versions), [SUPPORT.md](SUPPORT.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (Contributor Covenant 2.1), issue forms for bug reports and feature requests, and a pull request template.
 
 ### Fixed
 
 - README: switching from the staging to the production CA now says to delete the staging certificate or change `AZURE_CERT_NAME` — the renewal check does not look at the issuer, so a valid staging certificate was kept. Troubleshooting refers to the log lines the app actually writes (`certificate renewed`, `uploading to key vault`) instead of a nonexistent `importing certificate`.
+
+### Security
+
+- Go 1.27.4 → 1.27.5 and `golang.org/x/net` `v0.62.0` → `v0.64.0`, fixing [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052) in HTTP/2 (`net/http` and `x/net/http2`). `govulncheck` reports it as reachable through the Key Vault and identity clients and the HTTP listeners, and it failed the `govulncheck` job on every pull request. The `golang:1.27` builder in the Dockerfile and in the e2e mock is pinned to the digest carrying 1.27.5 (`69a6673`), and the `go` directive of both modules follows it. The other `golang.org/x/*` modules move with `x/net`: `crypto` `v0.60.0`, `mod` `v0.42.0`, `sync` `v0.25.0`, `sys` `v0.50.0`, `text` `v0.44.0`, `tools` `v0.52.0`.
 
 ## [1.3.2] - 2026-11-21
 

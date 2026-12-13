@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,8 +17,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azcertificates"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
-	"github.com/go-acme/lego/v4/certificate"
-	"github.com/go-acme/lego/v4/lego"
 
 	"github.com/emilgruzalski/acme-az-aca/internal/acme"
 	"github.com/emilgruzalski/acme-az-aca/internal/config"
@@ -47,7 +46,7 @@ func run() error {
 		return fmt.Errorf("azure credential: %w", err)
 	}
 
-	vaultURL := fmt.Sprintf("https://%s.vault.azure.net/", cfg.KeyVaultName)
+	vaultURL := cfg.VaultURL()
 	kvClient, err := azcertificates.NewClient(vaultURL, cred, nil)
 	if err != nil {
 		return fmt.Errorf("key vault certificates client: %w", err)
@@ -57,36 +56,43 @@ func run() error {
 		return fmt.Errorf("key vault secrets client: %w", err)
 	}
 
-	accountKey, err := keyvault.AccountKey(ctx, secretsClient, cfg.AccountSecretName)
-	if err != nil {
-		return fmt.Errorf("acme account key: %w", err)
-	}
-	legoClient, challenge, err := acme.NewClient(cfg.Email, cfg.ACMECAURL, accountKey)
-	if err != nil {
-		return err
-	}
+	// Nothing below talks to Key Vault or the CA yet: the account key, the
+	// CA's directory and the registration are fetched by the first cycle and
+	// retried by the next one, so an outage at startup is not fatal.
+	acmeClient, challenge := acme.New(acme.Options{
+		Email: cfg.Email,
+		CAURL: cfg.ACMECAURL,
+		AccountKey: func(ctx context.Context) (crypto.PrivateKey, error) {
+			return keyvault.AccountKey(ctx, secretsClient, cfg.AccountSecretName)
+		},
+	})
 
+	// Challenges are served on the ingress target port; health and status
+	// on a separate port the ingress does not expose, so /status error
+	// details (vault names, CA responses) stay inside the environment.
 	status := &cycleStatus{}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+	admin := http.NewServeMux()
+	admin.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	mux.Handle("/status", status)
-	mux.Handle("/.well-known/acme-challenge/", challenge)
+	admin.Handle("/status", status)
+	public := http.NewServeMux()
+	public.Handle("/.well-known/acme-challenge/", challenge)
 
-	server := &http.Server{
-		Addr:              ":80",
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
+	servers := []*http.Server{
+		{Addr: cfg.HTTPAddr, Handler: public, ReadHeaderTimeout: 10 * time.Second},
+		{Addr: cfg.AdminAddr, Handler: admin, ReadHeaderTimeout: 10 * time.Second},
 	}
-	serverErr := make(chan error, 1)
-	go func() {
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serverErr <- err
-		}
-	}()
-	slog.Info("http server listening", "addr", server.Addr)
+	serverErr := make(chan error, len(servers))
+	for _, srv := range servers {
+		go func() {
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serverErr <- fmt.Errorf("%s: %w", srv.Addr, err)
+			}
+		}()
+	}
+	slog.Info("http servers listening", "challenges", cfg.HTTPAddr, "admin", cfg.AdminAddr)
 	slog.Info("certificate manager started",
 		"domains", cfg.Domains,
 		"interval", cfg.CheckInterval,
@@ -94,20 +100,22 @@ func run() error {
 		"renew_before_days", cfg.RenewBeforeDays,
 	)
 
-	// A failed cycle retries after the shorter RetryInterval instead of
-	// waiting out the full CheckInterval. Either wait is jittered so that
-	// renewals happen at randomized times.
+	// A failed cycle retries with exponential backoff from RetryInterval up
+	// to CheckInterval. Every wait is jittered so that renewals happen at
+	// randomized times.
+	notifier := notify.New(cfg)
+	failures := 0
 	runCheck := func() time.Duration {
-		err := processCertificates(ctx, legoClient, kvClient, cfg)
+		err := processCertificates(ctx, acmeClient, kvClient, cfg)
 		status.record(err)
-		wait := cfg.CheckInterval
+		notifier.Cycle(cfg.Domains, err)
 		if err != nil {
-			slog.Error("certificate cycle failed", "domains", cfg.Domains, "error", err)
-			notify.OnError(cfg, "Certificate Processing Error",
-				fmt.Sprintf("Domains: %v\n\n%v", cfg.Domains, err))
-			wait = min(cfg.RetryInterval, cfg.CheckInterval)
+			failures++
+			slog.Error("certificate cycle failed", "domains", cfg.Domains, "error", err, "consecutive_failures", failures)
+		} else {
+			failures = 0
 		}
-		wait = jitter(wait)
+		wait := jitter(nextWait(cfg.CheckInterval, cfg.RetryInterval, failures))
 		slog.Info("next certificate check scheduled", "in", wait.Round(time.Second))
 		return wait
 	}
@@ -121,7 +129,11 @@ func run() error {
 			slog.Info("shutting down")
 			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer shutdownCancel()
-			return server.Shutdown(shutdownCtx)
+			var errs []error
+			for _, srv := range servers {
+				errs = append(errs, srv.Shutdown(shutdownCtx))
+			}
+			return errors.Join(errs...)
 		case err := <-serverErr:
 			return fmt.Errorf("http server: %w", err)
 		case <-timer.C:
@@ -130,30 +142,29 @@ func run() error {
 	}
 }
 
-func processCertificates(ctx context.Context, legoClient *lego.Client, kvClient *azcertificates.Client, cfg config.Config) error {
-	needsRenewal, err := keyvault.NeedsRenewal(ctx, kvClient, cfg.CertName, cfg.Domains, cfg.RenewBeforeDays)
+func processCertificates(ctx context.Context, acmeClient *acme.Client, kvClient *azcertificates.Client, cfg config.Config) error {
+	existing, err := keyvault.Get(ctx, kvClient, cfg.CertName)
 	if err != nil {
 		return fmt.Errorf("checking renewal: %w", err)
 	}
-	if !needsRenewal {
-		slog.Info("certificate still valid, skipping")
+	reason := keyvault.RenewalReason(existing, cfg.Domains, cfg.ACMECAURL, cfg.RenewBeforeDays, time.Now())
+	if reason == "" {
+		slog.Info("certificate still valid, skipping", "expires", existing.Expires)
 		return nil
 	}
+	slog.Info("certificate renewal needed", "reason", reason)
 
-	resource, err := legoClient.Certificate.Obtain(certificate.ObtainRequest{
-		Domains: cfg.Domains,
-		Bundle:  true,
-	})
+	certPEM, keyPEM, err := acmeClient.Obtain(ctx, cfg.Domains)
 	if err != nil {
-		return fmt.Errorf("obtaining certificate: %w", err)
+		return err
 	}
 
-	pfxData, err := pfx.Encode(resource.Certificate, resource.PrivateKey, cfg.PFXPassword)
+	pfxData, err := pfx.Encode(certPEM, keyPEM, cfg.PFXPassword)
 	if err != nil {
 		return fmt.Errorf("converting to PFX: %w", err)
 	}
 
-	if err := keyvault.ImportCertificate(ctx, kvClient, cfg.CertName, pfxData, cfg.PFXPassword); err != nil {
+	if err := keyvault.ImportCertificate(ctx, kvClient, cfg.CertName, pfxData, cfg.PFXPassword, cfg.ACMECAURL); err != nil {
 		return fmt.Errorf("uploading to key vault: %w", err)
 	}
 

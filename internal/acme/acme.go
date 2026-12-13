@@ -2,6 +2,7 @@
 package acme
 
 import (
+	"context"
 	"crypto"
 	"fmt"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/go-acme/lego/v4/certificate"
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/registration"
 )
@@ -61,31 +63,91 @@ func (p *ChallengeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(keyAuth))
 }
 
-// NewClient registers accountKey with the ACME CA at caURL and wires the
-// HTTP-01 challenge provider, which the caller must serve on port 80. ACME
-// account registration is idempotent per key, so re-registering with a
-// persisted key resolves to the existing account.
-func NewClient(email, caURL string, accountKey crypto.PrivateKey) (*lego.Client, *ChallengeProvider, error) {
-	user := &acmeUser{Email: email, key: accountKey}
-	legoCfg := lego.NewConfig(user)
-	legoCfg.CADirURL = caURL
+// KeyFunc loads the ACME account key. It is called from a renewal cycle,
+// not at startup, and again on the next cycle if it fails.
+type KeyFunc func(ctx context.Context) (crypto.PrivateKey, error)
 
-	client, err := lego.NewClient(legoCfg)
-	if err != nil {
-		return nil, nil, fmt.Errorf("acme client: %w", err)
-	}
+// Options selects the CA and the account.
+type Options struct {
+	Email      string
+	CAURL      string
+	AccountKey KeyFunc
+}
 
+// Client issues certificates from an ACME CA. Nothing is contacted until the
+// first cycle needs it: the account key, the CA's directory and the account
+// registration are all set up on first use, and whatever failed is tried
+// again on the next cycle. A Key Vault or CA outage while the container
+// starts therefore fails one cycle instead of crash-looping the process.
+type Client struct {
+	opts      Options
+	challenge *ChallengeProvider
+
+	user *acmeUser    // set once the account key is loaded
+	lego *lego.Client // set once the CA's directory is fetched
+}
+
+// New returns a client and the HTTP-01 challenge handler, which the caller
+// must serve on the port the ingress routes /.well-known/acme-challenge/ to.
+// It makes no network calls.
+func New(opts Options) (*Client, *ChallengeProvider) {
 	challenge := &ChallengeProvider{tokens: make(map[string]string)}
-	if err := client.Challenge.SetHTTP01Provider(challenge); err != nil {
-		return nil, nil, fmt.Errorf("acme http-01 provider: %w", err)
+	return &Client{opts: opts, challenge: challenge}, challenge
+}
+
+// connect loads the account key and fetches the CA's directory, once each.
+func (c *Client) connect(ctx context.Context) error {
+	if c.user == nil {
+		key, err := c.opts.AccountKey(ctx)
+		if err != nil {
+			return fmt.Errorf("acme account key: %w", err)
+		}
+		c.user = &acmeUser{Email: c.opts.Email, key: key}
+	}
+	if c.lego != nil {
+		return nil
 	}
 
-	reg, err := client.Registration.Register(registration.RegisterOptions{TermsOfServiceAgreed: true})
+	legoCfg := lego.NewConfig(c.user)
+	legoCfg.CADirURL = c.opts.CAURL
+	client, err := lego.NewClient(legoCfg) // fetches the directory
 	if err != nil {
-		return nil, nil, fmt.Errorf("acme registration: %w", err)
+		return fmt.Errorf("acme client: %w", err)
 	}
-	user.Registration = reg
-	slog.Info("acme account registered", "email", email, "ca", caURL)
+	if err := client.Challenge.SetHTTP01Provider(c.challenge); err != nil {
+		return fmt.Errorf("acme http-01 provider: %w", err)
+	}
+	c.lego = client
+	return nil
+}
 
-	return client, challenge, nil
+// register makes sure the ACME account exists. Registration is idempotent
+// per key, so re-registering a persisted key resolves to the existing account.
+func (c *Client) register() error {
+	if c.user.Registration != nil {
+		return nil
+	}
+	reg, err := c.lego.Registration.Register(registration.RegisterOptions{TermsOfServiceAgreed: true})
+	if err != nil {
+		return fmt.Errorf("acme registration: %w", err)
+	}
+	c.user.Registration = reg
+	slog.Info("acme account registered", "email", c.user.Email, "ca", c.opts.CAURL)
+	return nil
+}
+
+// Obtain issues a certificate covering domains and returns the PEM bundle
+// (leaf first) and the PEM private key.
+func (c *Client) Obtain(ctx context.Context, domains []string) (certPEM, keyPEM []byte, err error) {
+	if err := c.connect(ctx); err != nil {
+		return nil, nil, err
+	}
+	if err := c.register(); err != nil {
+		return nil, nil, err
+	}
+	res, err := c.lego.Certificate.Obtain(certificate.ObtainRequest{Domains: domains, Bundle: true})
+	if err != nil {
+		return nil, nil, fmt.Errorf("obtaining certificate: %w", err)
+	}
+	return res.Certificate, res.PrivateKey, nil
 }

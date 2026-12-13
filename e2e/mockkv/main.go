@@ -45,6 +45,7 @@ type vault struct {
 
 	mu      sync.Mutex
 	certs   map[string]*x509.Certificate
+	tags    map[string]map[string]string
 	secrets map[string]string
 	imports int
 }
@@ -55,6 +56,7 @@ func main() {
 		pebbleRoot: mustEnv("PEBBLE_ROOT_URL"),
 		pebbleCA:   mustEnv("PEBBLE_CA"),
 		certs:      map[string]*x509.Certificate{},
+		tags:       map[string]map[string]string{},
 		secrets:    map[string]string{},
 	}
 
@@ -146,7 +148,7 @@ func (v *vault) state(w http.ResponseWriter, _ *http.Request) {
 	for name := range v.secrets {
 		secrets = append(secrets, name)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"imports": v.imports, "certificates": certs, "secrets": secrets})
+	writeJSON(w, http.StatusOK, map[string]any{"imports": v.imports, "certificates": certs, "tags": v.tags, "secrets": secrets})
 }
 
 func (v *vault) keyVault(w http.ResponseWriter, r *http.Request) {
@@ -180,8 +182,9 @@ func (v *vault) keyVault(w http.ResponseWriter, r *http.Request) {
 
 	case kind == "certificates" && len(parts) == 3 && parts[2] == "import" && r.Method == http.MethodPost:
 		var body struct {
-			Value string `json:"value"`
-			Pwd   string `json:"pwd"`
+			Value string            `json:"value"`
+			Pwd   string            `json:"pwd"`
+			Tags  map[string]string `json:"tags"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, kvError("BadParameter", err.Error()))
@@ -194,6 +197,7 @@ func (v *vault) keyVault(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		v.certs[name] = cert
+		v.tags[name] = body.Tags
 		v.imports++
 		log.Printf("import #%d %s: SANs=%v issuer=%q expires=%s",
 			v.imports, name, cert.DNSNames, cert.Issuer.CommonName, cert.NotAfter.Format(time.RFC3339))
@@ -285,8 +289,9 @@ func (v *vault) fetchPebbleRoot() ([]byte, error) {
 
 func (v *vault) certBundle(name string, cert *x509.Certificate) map[string]any {
 	return map[string]any{
-		"id":  fmt.Sprintf("https://%s/certificates/%s/1", v.host, name),
-		"cer": base64.StdEncoding.EncodeToString(cert.Raw),
+		"tags": v.tags[name],
+		"id":   fmt.Sprintf("https://%s/certificates/%s/1", v.host, name),
+		"cer":  base64.StdEncoding.EncodeToString(cert.Raw),
 		"attributes": map[string]any{
 			"enabled": true,
 			"nbf":     cert.NotBefore.Unix(),

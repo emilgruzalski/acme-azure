@@ -49,3 +49,19 @@ func TestJitterLeavesTinyWaitsAlone(t *testing.T) {
 		}
 	}
 }
+
+func TestNextWaitBacksOff(t *testing.T) {
+	check, retry := 24*time.Hour, time.Hour
+	want := []time.Duration{24 * time.Hour, time.Hour, 2 * time.Hour, 4 * time.Hour, 8 * time.Hour, 16 * time.Hour, 24 * time.Hour, 24 * time.Hour}
+	for failures, w := range want {
+		if got := nextWait(check, retry, failures); got != w {
+			t.Errorf("nextWait(failures=%d) = %s, want %s", failures, got, w)
+		}
+	}
+	if got := nextWait(time.Hour, 2*time.Hour, 1); got != time.Hour {
+		t.Errorf("retry above check interval: got %s, want capped at 1h", got)
+	}
+	if got := nextWait(check, retry, 1000); got != check {
+		t.Errorf("many failures: got %s, want %s", got, check)
+	}
+}

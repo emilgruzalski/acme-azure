@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -24,21 +25,89 @@ func TestLoadConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("missing EMAIL", func(t *testing.T) {
-		t.Setenv("DOMAINS", "example.com")
+	t.Run("EMAIL is optional", func(t *testing.T) {
+		setRequired(t)
 		t.Setenv("EMAIL", "")
-		t.Setenv("AZURE_KEYVAULT_NAME", "myvault")
+		if _, err := Load(); err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("missing key vault", func(t *testing.T) {
+		setRequired(t)
+		t.Setenv("AZURE_KEYVAULT_NAME", "")
 		if _, err := Load(); err == nil {
 			t.Error("expected error")
 		}
 	})
 
-	t.Run("missing AZURE_KEYVAULT_NAME", func(t *testing.T) {
-		t.Setenv("DOMAINS", "example.com")
-		t.Setenv("EMAIL", "test@example.com")
+	t.Run("key vault URL", func(t *testing.T) {
+		setRequired(t)
 		t.Setenv("AZURE_KEYVAULT_NAME", "")
+		t.Setenv("AZURE_KEYVAULT_URL", "https://myvault.vault.azure.cn/")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.VaultURL(); got != "https://myvault.vault.azure.cn/" {
+			t.Errorf("VaultURL: got %q", got)
+		}
+		t.Setenv("AZURE_KEYVAULT_URL", "myvault.vault.azure.cn")
 		if _, err := Load(); err == nil {
-			t.Error("expected error")
+			t.Error("expected error for a URL without https://")
+		}
+	})
+
+	t.Run("key vault name builds the public cloud URL", func(t *testing.T) {
+		setRequired(t)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.VaultURL(); got != "https://myvault.vault.azure.net/" {
+			t.Errorf("VaultURL: got %q", got)
+		}
+	})
+
+	t.Run("domains are normalized", func(t *testing.T) {
+		setRequired(t)
+		t.Setenv("DOMAINS", " Example.com, www.example.com,example.com,, ")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(cfg.Domains, []string{"example.com", "www.example.com"}) {
+			t.Errorf("Domains: %q", cfg.Domains)
+		}
+		t.Setenv("DOMAINS", " , ")
+		if _, err := Load(); err == nil {
+			t.Error("expected error for a blank domain list")
+		}
+	})
+
+	t.Run("listeners", func(t *testing.T) {
+		setRequired(t)
+		t.Setenv("ADMIN_ADDR", ":8080")
+		if _, err := Load(); err == nil {
+			t.Error("expected error when HTTP_ADDR and ADMIN_ADDR collide")
+		}
+	})
+
+	t.Run("notifications need SMTP settings", func(t *testing.T) {
+		setRequired(t)
+		t.Setenv("NOTIFY_EMAIL_ENABLED", "true")
+		t.Setenv("SMTP_HOST", "smtp.example.com")
+		t.Setenv("SMTP_USERNAME", "u")
+		if _, err := Load(); err == nil {
+			t.Error("expected error without SMTP_PASSWORD")
+		}
+		t.Setenv("SMTP_PASSWORD", "p")
+		if _, err := Load(); err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+		t.Setenv("EMAIL", "")
+		if _, err := Load(); err == nil {
+			t.Error("expected error without a sender or recipient")
 		}
 	})
 
@@ -86,6 +155,9 @@ func TestLoadConfig(t *testing.T) {
 		}
 		if cfg.SMTPPort != "587" {
 			t.Errorf("SMTPPort default: got %q", cfg.SMTPPort)
+		}
+		if cfg.HTTPAddr != ":8080" || cfg.AdminAddr != ":8081" {
+			t.Errorf("listener defaults: got %q / %q", cfg.HTTPAddr, cfg.AdminAddr)
 		}
 		if cfg.NotifyEnabled {
 			t.Error("NotifyEnabled should default to false")

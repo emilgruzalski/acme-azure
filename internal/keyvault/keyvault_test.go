@@ -4,48 +4,45 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
-	"crypto/x509/pkix"
-	"math/big"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestDomainsMissingFromCert(t *testing.T) {
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(3),
-		Subject:      pkix.Name{CommonName: "a.example.com"},
-		DNSNames:     []string{"a.example.com", "*.wild.example.com"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestRenewalReason(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	leaf := &x509.Certificate{DNSNames: []string{"a.example.com", "*.wild.example.com"}}
+	in60d := now.AddDate(0, 0, 60)
+	in10d := now.AddDate(0, 0, 10)
+	const ca = "https://acme-v02.api.letsencrypt.org/directory"
+	domains := []string{"a.example.com", "*.wild.example.com"}
 
 	tests := []struct {
 		name    string
-		der     []byte
+		e       *Existing
 		domains []string
-		want    []string
+		want    string // substring; "" means no renewal
 	}{
-		{"all covered", der, []string{"a.example.com", "sub.wild.example.com"}, nil},
-		{"one missing", der, []string{"a.example.com", "b.example.com"}, []string{"b.example.com"}},
-		{"all missing", der, []string{"x.example.com", "y.example.com"}, []string{"x.example.com", "y.example.com"}},
-		{"empty der falls through", nil, []string{"a.example.com"}, nil},
-		{"garbage der falls through", []byte("not a cert"), []string{"a.example.com"}, nil},
+		{"valid", &Existing{Leaf: leaf, Expires: &in60d, CA: ca}, domains, ""},
+		{"valid, legacy cert without CA tag", &Existing{Leaf: leaf, Expires: &in60d}, domains, ""},
+		{"valid, domains differ only in case", &Existing{Leaf: leaf, Expires: &in60d, CA: ca}, []string{"A.example.com", "*.WILD.example.com"}, ""},
+		{"unparseable CER falls through to expiry", &Existing{Expires: &in60d, CA: ca}, []string{"x.example.com"}, ""},
+		{"missing", nil, domains, "no certificate"},
+		{"other CA", &Existing{Leaf: leaf, Expires: &in60d, CA: "https://acme-staging-v02.api.letsencrypt.org/directory"}, domains, "issued by"},
+		{"domain added", &Existing{Leaf: leaf, Expires: &in60d, CA: ca}, append(domains, "b.example.com"), "missing [b.example.com]"},
+		{"domain removed", &Existing{Leaf: leaf, Expires: &in60d, CA: ca}, []string{"a.example.com"}, "no longer configured [*.wild.example.com]"},
+		{"wildcard is not its subdomain", &Existing{Leaf: leaf, Expires: &in60d, CA: ca}, []string{"a.example.com", "sub.wild.example.com"}, "missing [sub.wild.example.com]"},
+		{"no expiry", &Existing{Leaf: leaf, CA: ca}, domains, "no expiry"},
+		{"inside renewal window", &Existing{Leaf: leaf, Expires: &in10d, CA: ca}, domains, "within 30 days"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := domainsMissingFromCert(tc.der, tc.domains)
-			if len(got) != len(tc.want) {
-				t.Fatalf("got %v, want %v", got, tc.want)
+			got := RenewalReason(tc.e, tc.domains, ca, 30, now)
+			if tc.want == "" && got != "" {
+				t.Fatalf("got %q, want no renewal", got)
 			}
-			for i := range got {
-				if got[i] != tc.want[i] {
-					t.Fatalf("got %v, want %v", got, tc.want)
-				}
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("got %q, want it to contain %q", got, tc.want)
 			}
 		})
 	}

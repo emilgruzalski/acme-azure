@@ -20,3 +20,19 @@ func jitter(d time.Duration) time.Duration {
 	}
 	return d - spread + rand.N(2*spread+1)
 }
+
+// nextWait is how long to sleep after a cycle, before jitter: the check
+// interval after a success, and after the n-th consecutive failure the retry
+// interval doubled n-1 times, capped at the check interval. A misconfigured
+// ingress or DNS then costs a handful of failed validations a day instead of
+// one an hour.
+func nextWait(check, retry time.Duration, failures int) time.Duration {
+	if failures == 0 {
+		return check
+	}
+	wait := retry
+	for i := 1; i < failures && wait < check; i++ {
+		wait *= 2
+	}
+	return min(wait, check)
+}
